@@ -57,7 +57,8 @@ extern u8 PCT, FULL, PD, PENDING;
 extern u32 PREP_BUF;
 extern u16 PREP_SIZE;
 extern u16 EFF_MTU;
-extern u8 LL_BUSY, LINK, REPLIES, TICK;
+extern u8 LL_BUSY, RUN[3];
+extern u8 UNIT_ID[6];
 #else
 #define BTN (*(volatile u32 *)0x84342c)
 #define LX (*(volatile u16 *)0x8433ec)
@@ -74,10 +75,12 @@ extern u8 LL_BUSY, LINK, REPLIES, TICK;
 #define PREP_SIZE (*(volatile u16 *)0x843630) /* ... and its size */
 #define EFF_MTU (*(volatile u16 *)0x842f22)   /* the connection's ATT MTU, 23 until exchanged */
 #define LL_BUSY (*(volatile u8 *)0x842f71)    /* nonzero: ble_notify refuses (0xa1) */
-#define LINK (*(volatile u8 *)0x8407dc)       /* dead RAM code byte, 0 at boot, then 1 */
-#define REPLIES (*(volatile u8 *)0x8407dd)    /* unprompted replies sent on this connection */
-#define TICK (*(volatile u8 *)0x8407de)       /* passes, for their spacing */
+#define RUN ((volatile u8 *)0x8407dc)         /* dead RAM code bytes: LINK, REPLIES, TICK */
+#define UNIT_ID ((volatile u8 *)0x8439d8)     /* 6 bytes from the flash chip's unique ID, set at boot (0xf87c) */
 #endif
+#define LINK 0		/* RUN[LINK]: 0 at boot, then 1 */
+#define REPLIES 1	/* unprompted replies sent on this connection */
+#define TICK 2		/* passes, for their spacing */
 #define BURST 40	/* unprompted features replies per connection, ~35 ms apart: ~1.5 s */
 #define PREP_RAM 0x8407e0	/* dead RAM code run 0x7dc-0x84c: 64 bytes for the prepare-write buffer */
 #define PREP_LEN 64
@@ -98,10 +101,17 @@ int l2cap_send(int conn, int cid, const u8 *head, int head_len, const u8 *p, int
 /* The features reply (SDL ProcessSDLFeaturesResponse, value[k] = data[k - 1]): command 2, protocol 1, rumble and both
  * sticks and triggers, Xbox type (SDL_GAMEPAD_TYPE_XBOXONE = 3) with ABXY faces (1 << 5), 8 ms polling, no IMU,
  * button masks (all of byte 0 so SDL makes a hat of the d-pad; L3 R3 LB RB and paddles 1; Start Back Guide and
- * paddles 2: both paddle pairs make SDL's PADDLESTYLE_FOUR), no touchpad, serial 0. */
-static const u8 features[63] = {
+ * paddles 2: both paddle pairs make SDL's PADDLESTYLE_FOUR), no touchpad, then the serial (data[18..23], value[19..24]),
+ * zeros after it. Only the start is stored: sinput_link builds the 63 bytes on the stack.
+ *
+ * The serial is Steam's id for the controller (it was 0 for every 2C, and Steam took any two as one controller with one
+ * config). It is the address stock gives a blank address sector (0xd698): e4:17:d8 and three bytes from the 6 that stock
+ * derives at boot from the flash chip's unique ID (0xf87c, at UNIT_ID). The address in the sector goes up by one with
+ * every pairing (0xd724); this does not, so Steam keeps the same controller through re-pairing. SDL prints data[18]
+ * first, so it reads as bluetoothctl shows an address. */
+static const u8 features[22] = {
 	0x02, 0x01, 0x00, 0xf1, 0x00, 0x03, 0x20, 0x40, 0x1f, 0x00, 0x00, 0x00, 0x00,
-	0xff, 0xcf, 0x37, 0x00,
+	0xff, 0xcf, 0x37, 0x00, 0x00, 0x00, 0xe4, 0x17, 0xd8,
 };
 
 /* SInput button bit k <- 2C button word bit src[k] - 1 (0 = never: pack_sinput shifts the word up by one, so its bit 0
@@ -127,21 +137,37 @@ static u32 trig(u32 v) /* u8 0-255 -> s16 bits, -32768 released */
 	return ((v & 0xff) * 257) ^ 0x8000;
 }
 
-/* Every pass, before the reports: the unprompted replies (see the top). In the tables region after the tables (sinput.ld),
- * as the packer slot is nearly full. */
+/* Every pass, before the reports: the unprompted replies (see the top), then the features reply if one is due. In the
+ * Report Map region (sinput.ld), as the packer slot is full. The L2CAP send copies the reply out before it returns
+ * (0x1484c), so the stack is a fine place to build it. */
 __attribute__((noinline, section(".sinputcode"))) void sinput_link(void)
 {
-	if (EFF_MTU <= 23 || !LINK) {	/* a new connection before the host's MTU exchange (the stack resets the MTU to 23
-					 * at 0x14528): a new burst once the exchange raises it; !LINK only guards the first pass
-					 * after boot */
-		LINK = 1;
-		REPLIES = 0;
+	u8 v[63];
+	u8 *run = (u8 *)RUN;	/* only this reads and writes them */
+	volatile u8 *pending = &PENDING;
+	const volatile u8 *id = UNIT_ID;
+	u32 k, n;
+
+	__asm__("" : "+r"(run), "+r"(pending), "+r"(id));	/* base registers, not a literal per byte (space) */
+	if (EFF_MTU <= 23 || !run[LINK]) {	/* a new connection before the host's MTU exchange (the stack resets the MTU
+						 * to 23 at 0x14528): a new burst once the exchange raises it; !LINK only guards
+						 * the first pass after boot */
+		run[LINK] = 1;
+		run[REPLIES] = 0;
+	} else if (!*pending && (n = run[REPLIES]) < BURST) {
+		if (!(++run[TICK] & 7)) {
+			*pending = 1;	/* unprompted reply (see the top) */
+			run[REPLIES] = n + 1;
+		}
+	}
+	if (!*pending || LL_BUSY)
 		return;
-	}
-	if (!PENDING && REPLIES < BURST && !(++TICK & 7)) {
-		PENDING = 1;	/* unprompted reply (see the top) */
-		REPLIES++;
-	}
+	for (k = 0; k < sizeof v; k++)
+		v[k] = k < sizeof features ? features[k] : 0;
+	for (k = 0; k < 3; k++)		/* address bytes 2, 1, 0 as 0xd698 makes them (high to low, as SDL prints) */
+		v[22 + k] = id[k] ^ id[k + 3];
+	if (l2cap_send(CONN, 4, reply_head, sizeof reply_head, v, sizeof v) == 0)
+		*pending = 0;	/* else (no connection, MTU still 23) try again on the next pass */
 }
 
 int pack_sinput(void)
@@ -153,8 +179,6 @@ int pack_sinput(void)
 	PREP_BUF = PREP_RAM;	/* long writes work from the first one (see the top) */
 	PREP_SIZE = PREP_LEN;
 	sinput_link();
-	if (PENDING && !LL_BUSY && l2cap_send(CONN, 4, reply_head, sizeof reply_head, features, sizeof features) == 0)
-		PENDING = 0;	/* else (busy, no connection) try again on the next pass */
 
 	r[0] = PD & 1 ? (FULL ? 3 : 2) : 4;
 	r[1] = PCT > 100 ? 100 : PCT;
