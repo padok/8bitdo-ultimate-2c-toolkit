@@ -63,7 +63,7 @@ class SinputRecipeTest(unittest.TestCase):
         st = recipes.identify(img, **self.k)
         self.assertEqual((st.known, st.recipes, st.names), (True, tuple(sorted(keys)), {"bt_sinput": "Steam's 2C"}))
         self.assertEqual(recipes.identify(self.build(keys), **self.k).names, {"bt_sinput": "8BitDo Ultimate 2C (SInput)"})
-        for bad in ("x" * 28, " padded", "Ümlaut", ""):
+        for bad in ("x" * 28, " padded", "Ü" * 14, ""):   # Ü takes two bytes: 28
             if bad:
                 with self.assertRaises(RecipeError):
                     recipes.build(self.stock, keys, names={"bt_sinput": bad}, **self.k)
