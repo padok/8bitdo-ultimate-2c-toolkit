@@ -97,19 +97,24 @@ int l2cap_send(int conn, int cid, const u8 *head, int head_len, const u8 *p, int
 
 /* The features reply (SDL ProcessSDLFeaturesResponse, value[k] = data[k - 1]): command 2, protocol 1, rumble and both
  * sticks and triggers, Xbox type (SDL_GAMEPAD_TYPE_XBOXONE = 3) with ABXY faces (1 << 5), 8 ms polling, no IMU,
- * button masks (all of byte 0 so SDL makes a hat of the d-pad; L3 R3 LB RB and the paddles L4 R4; Start Back Guide),
- * no touchpad, serial 0. */
+ * button masks (all of byte 0 so SDL makes a hat of the d-pad; L3 R3 LB RB and paddles 1; Start Back Guide and
+ * paddles 2: both paddle pairs make SDL's PADDLESTYLE_FOUR), no touchpad, serial 0. */
 static const u8 features[63] = {
 	0x02, 0x01, 0x00, 0xf1, 0x00, 0x03, 0x20, 0x40, 0x1f, 0x00, 0x00, 0x00, 0x00,
-	0xff, 0xcf, 0x07, 0x00,
+	0xff, 0xcf, 0x37, 0x00,
 };
 
-/* SInput button bit k <- 2C button word bit src[k] (32 = never): S E W N (SDL_hidapi_sinput.c names bits 0-3 East South
+/* SInput button bit k <- 2C button word bit src[k] - 1 (0 = never: pack_sinput shifts the word up by one, so its bit 0
+ * is always clear, which spares the slot a test per bit): S E W N (SDL_hidapi_sinput.c names bits 0-3 East South
  * North West, but SDL_gamepad.c maps the first four joystick buttons to a b x y, so bit 0 is South; checked on hardware), up down left right; L3 R3 LB RB, LT RT
- * (analog only), L4 R4 as paddles 1; Start Back Guide. The word: 0 Start, 1 L3, 2 R3, 3 Select, 4 X, 5 Y, 6 right,
- * 7 left, 8 down, 9 up, 10 LB, 11 RB, 12 B, 13 A, 17 Home, 25 R4, 26 L4 (stock clears a mapped paddle's bit). */
+ * (analog only), square star as paddles 1; Start Back Guide, Capture (none); L4 R4 as paddles 2. SDL names the joystick
+ * buttons of four paddles paddle2 paddle1 (bits 14 15) and paddle4 paddle3 (bits 20 21), which Steam shows as P4 P2 and
+ * P3 P1: R4 P1, star P2, L4 P3, square P4. The word: 0 Start, 1 L3, 2 R3, 3 Select, 4 X, 5 Y, 6 right, 7 left, 8 down,
+ * 9 up, 10 LB, 11 RB, 12 B, 13 A, 16 star, 17 Home, 25 R4, 26 L4 (stock clears a mapped paddle's bit), 27 square,
+ * 28 the Bluetooth position of the mode switch (never a button). Star and square keep their stock functions (star + a
+ * button: turbo, 0xcc8c; square + L4 or R4 + buttons: map that paddle, 0xccc4): those read the word, this only sends it. */
 static const u8 reply_head[3] = {0x1b, H_REPLY, 0};	/* ATT Handle Value Notification, handle 0x19 */
-static const u8 src[19] = {13, 12, 4, 5, 9, 8, 7, 6, 1, 2, 10, 11, 32, 32, 26, 25, 0, 3, 17};
+static const u8 src[22] = {14, 13, 5, 6, 10, 9, 8, 7, 2, 3, 11, 12, 0, 0, 28, 17, 1, 4, 18, 0, 27, 26};
 
 static void put16(u8 *p, u32 v)
 {
@@ -142,7 +147,7 @@ __attribute__((noinline, section(".sinputcode"))) void sinput_link(void)
 int pack_sinput(void)
 {
 	u8 r[18];
-	u32 b = BTN, bits = 0, k;
+	u32 b = BTN << 1, bits = 0, k;	/* bit 0 clear: src 0 is never (see src) */
 	int ret;
 
 	PREP_BUF = PREP_RAM;	/* long writes work from the first one (see the top) */
@@ -154,8 +159,7 @@ int pack_sinput(void)
 	r[0] = PD & 1 ? (FULL ? 3 : 2) : 4;
 	r[1] = PCT > 100 ? 100 : PCT;
 	for (k = 0; k < sizeof src; k++)
-		if (src[k] < 32 && (b >> src[k] & 1))
-			bits |= 1u << k;
+		bits |= (b >> src[k] & 1) << k;
 	r[2] = bits;
 	r[3] = bits >> 8;
 	r[4] = bits >> 16;

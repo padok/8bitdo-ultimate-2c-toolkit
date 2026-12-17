@@ -48,13 +48,20 @@ HHL = bytes.fromhex(
     "c0".replace(" ", ""))
 MOTION = bytes.fromhex("0920150026ffff752095018102" "092116008026ff7f751095068102" "0922150026ff007508951d8102")
 
-# 2C button word bits (stock firmware): name -> bit
-W = dict(start=0, l3=1, r3=2, select=3, x=4, y=5, right=6, left=7, down=8, up=9, lb=10, rb=11, b=12, a=13, home=17,
-         r4=25, l4=26)
+# 2C button word bits (stock firmware): name -> bit. square and star are the two buttons below Select and Start:
+# square 27 (stock's paddle-mapping key, 0xccc4; jgus's 2.4 GHz relay showed it on hardware), star 16 (stock's turbo key:
+# the turbo setter 0xca44 runs while it is held, 0xcc8c). Bit 28 is the mode switch's Bluetooth position, not a button.
+W = dict(start=0, l3=1, r3=2, select=3, x=4, y=5, right=6, left=7, down=8, up=9, lb=10, rb=11, b=12, a=13, star=16,
+         home=17, r4=25, l4=26, square=27)
+BT_POSITION = 1 << 28
 # SDL gamepad button each 2C button must reach (Xbox layout: A south, B east), by SInput bit. SDL_gamepad.c maps the
-# first four joystick buttons to a b x y (South East West North), whatever SDL_hidapi_sinput.c names the bits.
-SINPUT_BIT = dict(a=0, b=1, x=2, y=3, up=4, down=5, left=6, right=7, l3=8, r3=9, lb=10, rb=11, l4=14, r4=15, start=16,
-                  select=17, home=18)
+# first four joystick buttons to a b x y (South East West North), whatever SDL_hidapi_sinput.c names the bits. The four
+# paddles, as Steam numbers them: R4 P1, star P2, L4 P3, square P4.
+SINPUT_BIT = dict(a=0, b=1, x=2, y=3, up=4, down=5, left=6, right=7, l3=8, r3=9, lb=10, rb=11, square=14, star=15,
+                  start=16, select=17, home=18, l4=20, r4=21)
+# The SDL gamepad button each 2C button reaches (the d-pad is SDL's hat).
+SDL_NAME = dict(a="a", b="b", x="x", y="y", l3="leftstick", r3="rightstick", lb="leftshoulder", rb="rightshoulder",
+                start="start", select="back", home="guide", r4="paddle3", star="paddle1", l4="paddle4", square="paddle2")
 
 
 def build():
@@ -109,6 +116,87 @@ class Sdl:
         bits = int.from_bytes(pkt[3:7], "little")
         return dict(plug=pkt[1], charge=pkt[2], bits=bits, lx=s16(7), ly=s16(9), rx=s16(11), ry=s16(13), lt=s16(15),
                     rt=s16(17))
+
+    @staticmethod
+    def setup(f):
+        """SDL_hidapi_sinput.c DeviceDynamicEncodingSetup and the button count after it: (the usage masks SDL keeps,
+        as a 32-bit word, and the styles it packs into the GUID's version)."""
+        m = f["masks"]
+        mask = [0xff, 0, 0x01, 0]                             # ABXY + d-pad; Start
+        lb, rb = m[1] & 0x04, m[1] & 0x08
+        bumper = 2 if lb and rb else 1 if lb or rb else 0
+        mask[1] |= (0x04 | 0x08) if bumper == 2 else lb or rb
+        digital = m[1] & 0x30 != 0
+        analog_t = f["ltrig"] or f["rtrig"]
+        analog = 3 if f["lstick"] and f["rstick"] else 1 if f["lstick"] else 2 if f["rstick"] else 0
+        mask[1] |= {3: 0x03, 1: 0x01, 2: 0x02, 0: 0}[analog]
+        trigger = 3 if analog_t and digital else 1 if analog_t else 2 if digital else 0
+        if trigger in (2, 3):
+            mask[1] |= 0x30
+        pg1, pg2 = m[1] & 0xc0 != 0, m[2] & 0x30 != 0
+        paddle = 2 if pg1 and pg2 else 1 if pg1 else 0
+        if paddle:
+            mask[1] |= 0xc0
+        if paddle == 2:
+            mask[2] |= 0x30
+        meta = 3 if m[2] & 0x08 else 2 if m[2] & 0x04 else 1 if m[2] & 0x02 else 0
+        mask[2] |= (0, 0x02, 0x06, 0x0e)[meta]
+        t1, t2 = m[2] & 0x40, m[2] & 0x80
+        touch = 2 if t1 and t2 else 1 if t1 else 0
+        mask[2] |= (0, 0x40, 0xc0)[touch]
+        misc = {0x0f: 4, 0x07: 3, 0x03: 2, 0x01: 1}.get(m[3] & 0x0f, 0)
+        mask[3] = (0, 0x01, 0x03, 0x07, 0x0f)[misc]
+        version = analog
+        for v, n in ((bumper, 3), (trigger, 4), (paddle, 3), (meta, 4), (touch, 3), (misc, 5)):
+            version = version * n + v
+        return int.from_bytes(bytes(mask), "little"), version
+
+    @staticmethod
+    def mapping(version):
+        """SDL_gamepad.c SDL_CreateMappingStringForSInputGamepad / SDL_SInputStylesMapExtraction, buttons only:
+        {joystick button index: gamepad button name}."""
+        styles = []
+        for n in (5, 3, 4, 3, 4, 3):                          # misc touch meta paddle trigger bumper
+            styles.append(version % n)
+            version //= n
+        misc, touch, meta, paddle, trigger, bumper = styles
+        analog = version % 4
+        names = ["a", "b", "x", "y"]
+        names += ["leftstick"] if analog in (1, 3) else []
+        names += ["rightstick"] if analog in (2, 3) else []
+        names += ["leftshoulder", "rightshoulder"][:bumper]
+        misc_end = 2 + (0, 1, 2, 3, 4)[misc]
+        if trigger == 2:
+            names += ["lefttrigger", "righttrigger"]
+        elif trigger == 3:
+            misc_end = max(misc_end, 3)
+            names += ["misc%d" % misc_end, "misc%d" % (misc_end + 1)]
+            misc_end += 2
+        if paddle:
+            names += ["paddle2", "paddle1"]                   # SInput's left/right order
+        names += ["start"]
+        names += [[], ["back"], ["back", "guide"], ["back", "guide", "misc1"]][meta]
+        if paddle == 2:
+            names += ["paddle4", "paddle3"]
+        if touch:
+            names += ["touchpad"]
+        if touch == 2:
+            names += ["misc%d" % misc_end]
+        names += ["misc%d" % (2 + i) for i in range((0, 1, 2, 3, 4)[misc])]
+        return dict(enumerate(names))
+
+    @staticmethod
+    def buttons(mask, bits):
+        """HIDAPI_DriverSInput_HandleStatePacket: the joystick buttons pressed. The d-pad bits are SDL's hat, and every
+        other bit SDL keeps is the next joystick button, in bit order."""
+        out, idx = set(), 0
+        for k in range(32):
+            if k in (4, 5, 6, 7) or not mask >> k & 1:
+                continue
+            if bits >> k & 1:
+                out.add(idx)
+            idx += 1
+        return out, idx
 
 
 def main():
@@ -168,6 +256,7 @@ def main():
     rng = random.Random(1)
     cases = [dict(), dict(lx=0, ly=0, rx=0xffff, ry=0xffff, lt=0xff, rt=0x80)]
     cases += [dict(btn=1 << W[k]) for k in W]
+    cases += [dict(btn=BT_POSITION), dict(btn=BT_POSITION | 1 << W["star"] | 1 << W["square"])]   # the switch is no button
     cases += [dict(btn=rng.getrandbits(32), lx=rng.getrandbits(16), ly=rng.getrandbits(16), rx=rng.getrandbits(16),
                    ry=rng.getrandbits(16), lt=rng.getrandbits(16), rt=rng.getrandbits(16), pct=rng.randrange(256),
                    full=rng.randrange(2), pd=rng.randrange(256)) for _ in range(2000)]
@@ -228,6 +317,29 @@ def main():
     for k, bit in SINPUT_BIT.items():
         want_mask |= 1 << bit
     check(int.from_bytes(bytes(f["masks"]), "little") == want_mask, "masks %r want %x" % (f["masks"], want_mask))
+
+    # --- what SDL makes of it: the mapping string from the reply, then each 2C button through a state report ---------
+    keep, version = Sdl.setup(f)
+    check(keep == want_mask, "SDL keeps the masks %x, not %x" % (keep, want_mask))
+    names = Sdl.mapping(version)
+    check(version == ((((((3 * 3 + 2) * 4 + 1) * 3 + 2) * 4 + 2) * 3 + 0) * 5 + 0),
+          "styles %d: two sticks, two bumpers, analog triggers, four paddles, Back + Guide" % version)
+    for k, want in SDL_NAME.items():
+        reset()
+        set_state(btn=1 << W[k])
+        lib.pack_sinput()
+        pressed, count = Sdl.buttons(keep, sdl.state(sdl.read(1, sent(0)[2]))["bits"])
+        check(count == len(names), "%d joystick buttons, %d in the mapping" % (count, len(names)))
+        got = [names.get(i) for i in sorted(pressed)]
+        check(got == [want], "%s reaches %r, not %s" % (k, got, want))
+    for k in ("up", "down", "left", "right"):
+        reset()
+        set_state(btn=1 << W[k])
+        lib.pack_sinput()
+        pressed, _ = Sdl.buttons(keep, sdl.state(sdl.read(1, sent(0)[2]))["bits"])
+        check(not pressed, "%s is the hat, not a button" % k)
+    reset()
+    set_state()
     g(ctypes.c_int, "calls").value = 0
     lib.pack_sinput()
     check(g(ctypes.c_int, "calls").value == 1, "no reply without a request")

@@ -10,7 +10,7 @@ SECTIONS
 	/DISCARD/ : { *(.comment) }
 }
 ASSERT(pack_sinput == 0xb908, "pack_sinput is not first in the slot")
-ASSERT(sinput_write == 0xba6c, "sinput_write moved: update SINPUT_WRITE in recipes.py")
+ASSERT(sinput_write == 0xba68, "sinput_write moved: update SINPUT_WRITE in recipes.py")
 ASSERT(SIZEOF(.sinput) <= 0xbad4 - 0xb908, "SInput code overflows the stock packer slot")
 ASSERT(0x18274 + 99 <= 0x182d8, "the SInput tables overlap the Report Map")
 ASSERT(0x182d8 + SIZEOF(.sinputdata) <= 0x18274 + 283, "the SInput tables overflow the Report Map region")
