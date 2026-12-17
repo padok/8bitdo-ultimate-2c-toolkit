@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Native test of sinput.c: compile it for the host (-DHOST) as a shared library, drive it with ctypes, and read what
+it sends the way SDL's HIDAPI SInput driver does (SDL_hidapi_sinput.c: HIDAPI_DriverSInput_HandleStatePacket,
+RetrieveSDLFeatures, ProcessSDLFeaturesResponse). The meaning of the 2C's state comes from the stock firmware and
+upstream's pack_xbox, not from the C. Also checks sinput-report-map.hex against the SInput library's descriptor.
+The TC32 build is done by build.sh."""
+import ctypes, os, random, struct, subprocess, sys, tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STUBS = r"""
+typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32;
+u32 BTN; u16 LX, LY, RX, RY, LT, RT; u8 PCT, FULL, PD, PENDING;
+u32 PREP_BUF; u16 PREP_SIZE; u16 EFF_MTU; u8 LL_BUSY, LINK, REPLIES, TICK;
+int notify_ret[2];              /* what a send returns: [0] handle 0x19, [1] handle 0x1d */
+int calls, after_calls, after_arg, l2_calls, l2_cid, l2_bad;
+int n_handle[4], n_len[4], n_conn[4]; u8 n_data[4][64];
+int l2cap_send(int conn, int cid, const u8 *h, int hl, const u8 *p, int len) {   /* an ATT notification: as ble_notify */
+    int i, handle = h[1] | h[2] << 8;
+    l2_calls++; l2_cid = cid;
+    if (hl + len > EFF_MTU) return 0x81;       /* as the stack: nothing beyond the MTU */
+    i = calls++ & 3;
+    if (hl != 3 || h[0] != 0x1b) l2_bad++;
+    n_conn[i] = conn; n_handle[i] = handle; n_len[i] = len;
+    for (int k = 0; k < len && k < 64; k++) n_data[i][k] = p[k];
+    return notify_ret[handle == 0x1d];
+}
+int motor_calls; u32 motor_args[3];
+int ble_notify(int conn, int handle, u8 *p, int len) {
+    int i = calls++ & 3;
+    n_conn[i] = conn; n_handle[i] = handle; n_len[i] = len;
+    for (int k = 0; k < len && k < 64; k++) n_data[i][k] = p[k];
+    return notify_ret[handle == 0x1d];
+}
+void after_notify(int r) { after_calls++; after_arg = r; }
+void motor_set(u32 s, u32 w, u32 h) { motor_calls++; motor_args[0] = s; motor_args[1] = w; motor_args[2] = h; }
+"""
+
+# HandHeldLegend/SINPUT-LIB-HID sinput_lib_hid.c k_sinput_hid_report_descriptor (MIT-0), 139 bytes.
+HHL = bytes.fromhex(
+    "05010905a101"
+    "8501" "0600ff0901150025ff750895028102"
+    "0509190129201500250175019520 8102"
+    "050109300931093209350933093416008026ff7f751095068102"
+    "0600ff" "0920150026ffff752095018102" "092116008026ff7f751095068102" "0922150026ff007508951d8102"
+    "8502" "0923150026ff007508953f8102"
+    "8503" "0924150026ff007508952f9102"
+    "c0".replace(" ", ""))
+MOTION = bytes.fromhex("0920150026ffff752095018102" "092116008026ff7f751095068102" "0922150026ff007508951d8102")
+
+# 2C button word bits (stock firmware): name -> bit
+W = dict(start=0, l3=1, r3=2, select=3, x=4, y=5, right=6, left=7, down=8, up=9, lb=10, rb=11, b=12, a=13, home=17,
+         r4=25, l4=26)
+# SDL gamepad button each 2C button must reach (Xbox layout: A south, B east), by SInput bit. SDL_gamepad.c maps the
+# first four joystick buttons to a b x y (South East West North), whatever SDL_hidapi_sinput.c names the bits.
+SINPUT_BIT = dict(a=0, b=1, x=2, y=3, up=4, down=5, left=6, right=7, l3=8, r3=9, lb=10, rb=11, l4=14, r4=15, start=16,
+                  select=17, home=18)
+
+
+def build():
+    d = tempfile.mkdtemp(prefix="sinput-test-")
+    with open(os.path.join(d, "stubs.c"), "w") as f:
+        f.write(STUBS)
+    so = os.path.join(d, "sinput.so")
+    subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-Wall", "-Werror", "-DHOST", "-o", so,
+                    os.path.join(HERE, "sinput.c"), os.path.join(d, "stubs.c")], check=True)
+    return ctypes.CDLL(so)
+
+
+def parse_descriptor(m):
+    """{(kind, report_id): payload bytes} from a HID report descriptor (short items only)."""
+    i, rid, size, count, sizes = 0, 0, 0, 0, {}
+    while i < len(m):
+        p = m[i]
+        n = (0, 1, 2, 4)[p & 3]
+        v = int.from_bytes(m[i + 1:i + 1 + n], "little")
+        tag = p & 0xfc
+        if tag == 0x84: rid = v
+        elif tag == 0x74: size = v
+        elif tag == 0x94: count = v
+        elif tag in (0x80, 0x90, 0xb0):
+            k = {0x80: "in", 0x90: "out", 0xb0: "feature"}[tag]
+            sizes[(k, rid)] = sizes.get((k, rid), 0) + size * count
+        i += 1 + n
+    return {k: v // 8 for k, v in sizes.items()}
+
+
+class Sdl:
+    """What SDL does with the packets, over Windows HID: every input read is padded to the longest input report + ID."""
+
+    def __init__(self, read_len):
+        self.read_len = read_len
+
+    def read(self, rid, value):
+        return bytes([rid]) + value + bytes(self.read_len - 1 - len(value))
+
+    def features(self, pkt):
+        assert len(pkt) == 64 and pkt[0] == 2 and pkt[1] == 2, "SDL ignores this as the features reply"
+        d = pkt[2:]
+        f = dict(version=d[0] | d[1] << 8, rumble=bool(d[2] & 1), leds=bool(d[2] & 2), accel=bool(d[2] & 4),
+                 gyro=bool(d[2] & 8), lstick=bool(d[2] & 0x10), rstick=bool(d[2] & 0x20), ltrig=bool(d[2] & 0x40),
+                 rtrig=bool(d[2] & 0x80), touch=bool(d[3] & 1), type=d[4], face=d[5] >> 5, sub=d[5] & 0x1f,
+                 poll_us=d[6] | d[7] << 8, masks=list(d[12:16]), touchpads=d[16])
+        return f
+
+    def state(self, pkt):
+        assert pkt[0] == 1
+        s16 = lambda i: struct.unpack_from("<h", pkt, i)[0]
+        bits = int.from_bytes(pkt[3:7], "little")
+        return dict(plug=pkt[1], charge=pkt[2], bits=bits, lx=s16(7), ly=s16(9), rx=s16(11), ry=s16(13), lt=s16(15),
+                    rt=s16(17))
+
+
+def main():
+    lib = build()
+    g = lambda t, n: t.in_dll(lib, n)
+    fails = 0
+
+    def check(cond, msg):
+        nonlocal fails
+        if not cond:
+            fails += 1
+            print("FAIL", msg)
+
+    # --- the Report Map ------------------------------------------------------------------------------------------
+    m = bytes.fromhex(open(os.path.join(HERE, "sinput-report-map.hex")).read())
+    check(len(HHL) == 139, "HHL descriptor transcription is %d bytes, not 139" % len(HHL))
+    check(HHL.replace(MOTION, b"") == m, "sinput-report-map.hex is not the SInput descriptor without its motion fields")
+    sizes = parse_descriptor(m)
+    check(sizes == {("in", 1): 18, ("in", 2): 63, ("out", 3): 47}, "report sizes %r" % sizes)
+    check(len(m) <= 0x182d8 - 0x18274, "the map runs into the tables at 0x182d8")
+    sdl = Sdl(1 + max(v for (k, _), v in sizes.items() if k == "in"))
+    check(sdl.read_len == 64, "Windows read length %d: SDL needs 64 for the features reply" % sdl.read_len)
+
+    def set_state(btn=0, lx=0x8000, ly=0x8000, rx=0x8000, ry=0x8000, lt=0, rt=0, pct=50, full=0, pd=0):
+        g(ctypes.c_uint32, "BTN").value = btn
+        for n, v in (("LX", lx), ("LY", ly), ("RX", rx), ("RY", ry), ("LT", lt), ("RT", rt)):
+            g(ctypes.c_uint16, n).value = v
+        g(ctypes.c_uint8, "PCT").value = pct
+        g(ctypes.c_uint8, "FULL").value = full
+        g(ctypes.c_uint8, "PD").value = pd
+
+    def reset():
+        for n in ("calls", "after_calls", "after_arg", "motor_calls"):
+            g(ctypes.c_int, n).value = 0
+        g(ctypes.c_uint8, "PENDING").value = 0
+        nr = (ctypes.c_int * 2).in_dll(lib, "notify_ret")
+        nr[0] = nr[1] = 0
+        g(ctypes.c_uint16, "EFF_MTU").value = 72     # a connection whose burst is over
+        g(ctypes.c_uint8, "LINK").value = 1
+        g(ctypes.c_uint8, "REPLIES").value = 40
+        g(ctypes.c_uint8, "LL_BUSY").value = 0
+
+    def sent(i):
+        n = g(ctypes.c_int * 4, "n_len")[i]
+        return (g(ctypes.c_int * 4, "n_conn")[i], g(ctypes.c_int * 4, "n_handle")[i],
+                bytes((ctypes.c_uint8 * 64).from_buffer(g(ctypes.c_uint8 * 64 * 4, "n_data")[i]))[:n])
+
+    def write(value):
+        """The output report's write callback with a Telink ATT write packet: L2CAP length at [2..3], value at [9]."""
+        n = 3 + len(value)
+        pkt = bytes([0, 0, n & 0xff, n >> 8, 4, 0, 0x52, 0x21, 0x00]) + bytes(value)
+        buf = (ctypes.c_uint8 * len(pkt)).from_buffer_copy(pkt)
+        return lib.sinput_write(buf)
+
+    # --- the state report, as SDL reads it ------------------------------------------------------------------------
+    reset()
+    rng = random.Random(1)
+    cases = [dict(), dict(lx=0, ly=0, rx=0xffff, ry=0xffff, lt=0xff, rt=0x80)]
+    cases += [dict(btn=1 << W[k]) for k in W]
+    cases += [dict(btn=rng.getrandbits(32), lx=rng.getrandbits(16), ly=rng.getrandbits(16), rx=rng.getrandbits(16),
+                   ry=rng.getrandbits(16), lt=rng.getrandbits(16), rt=rng.getrandbits(16), pct=rng.randrange(256),
+                   full=rng.randrange(2), pd=rng.randrange(256)) for _ in range(2000)]
+    for c in cases:
+        reset()
+        set_state(**c)
+        lib.pack_sinput.restype = ctypes.c_int
+        ret = lib.pack_sinput()
+        check(g(ctypes.c_int, "calls").value == 1, "one notify per pass without a features request")
+        conn, h, v = sent(0)
+        check((conn, h, len(v)) == (0x40, 0x1d, 18), "state sent as %x %x %d" % (conn, h, len(v)))
+        check(len(v) + 3 + 4 <= 27, "state does not fit one 27-byte link-layer packet")
+        check(g(ctypes.c_int, "after_calls").value == 1 and ret == 0, "after_notify")
+        s = sdl.state(sdl.read(1, v))
+        full = {**dict(lx=0x8000, ly=0x8000, rx=0x8000, ry=0x8000, lt=0, rt=0, btn=0, pct=50, full=0, pd=0), **c}
+        want_bits = 0
+        for k, bit in SINPUT_BIT.items():
+            if full["btn"] >> W[k] & 1:
+                want_bits |= 1 << bit
+        check(s["bits"] == want_bits, "buttons %x want %x for %r" % (s["bits"], want_bits, c))
+        # SDL: -32768 = left / up, +32767 = right / down. The 2C: X 0 = right, Y 0 = up (pack_xbox: 0xffff - X, Y).
+        check(s["lx"] == (0xffff - full["lx"]) - 0x8000 and s["rx"] == (0xffff - full["rx"]) - 0x8000, "x axes %r" % c)
+        check(s["ly"] == full["ly"] - 0x8000 and s["ry"] == full["ry"] - 0x8000, "y axes %r" % c)
+        for k in ("lt", "rt"):
+            t = full[k] & 0xff
+            check(s[k] == t * 257 - 0x8000, "%s %d -> %d" % (k, t, s[k]))
+        want_plug = (3 if full["full"] else 2) if full["pd"] & 1 else 4
+        check(s["plug"] == want_plug and s["charge"] == min(full["pct"], 100), "battery %r -> %r" % (c, s))
+    reset()
+    set_state(lt=0, rt=0xff)
+    lib.pack_sinput()
+    s = sdl.state(sdl.read(1, sent(0)[2]))
+    check(s["lt"] == -32768 and s["rt"] == 32767, "trigger ends %r" % s)
+
+    # --- the features request and reply ---------------------------------------------------------------------------
+    reset()
+    set_state()
+    cmd = [0x02] + [0] * 46                       # SDL writes [3, 2, 0...] (48 bytes); the value is the 47 after the ID
+    check(write(cmd) == 0, "write accepted")
+    check(g(ctypes.c_uint8, "PENDING").value == 1, "features request remembered")
+    nr = (ctypes.c_int * 2).in_dll(lib, "notify_ret")
+    nr[0] = 0x82                                  # the L2CAP send refuses: the reply does not go
+    lib.pack_sinput()
+    check(g(ctypes.c_int, "calls").value == 2 and sent(0)[1] == 0x19 and sent(1)[1] == 0x1d, "reply then state")
+    check(g(ctypes.c_uint8, "PENDING").value == 1, "a reply that did not go is sent again")
+    nr[0] = 0
+    g(ctypes.c_int, "calls").value = 0
+    lib.pack_sinput()
+    conn, h, v = sent(0)
+    check((conn, h, len(v)) == (0x40, 0x19, 63), "reply sent as %x %x %d" % (conn, h, len(v)))
+    check(g(ctypes.c_uint8, "PENDING").value == 0, "reply sent once")
+    f = sdl.features(sdl.read(2, v))
+    check(f["version"] == 1 and f["rumble"] and not f["leds"] and not f["accel"] and not f["gyro"], "features %r" % f)
+    check(f["lstick"] and f["rstick"] and f["ltrig"] and f["rtrig"] and not f["touch"], "axes %r" % f)
+    check(f["type"] == 3 and f["face"] == 1 and f["sub"] == 0, "Xbox type with ABXY faces %r" % f)
+    check(f["poll_us"] == 8000 and f["touchpads"] == 0, "polling %r" % f)
+    want_mask = 0
+    for k, bit in SINPUT_BIT.items():
+        want_mask |= 1 << bit
+    check(int.from_bytes(bytes(f["masks"]), "little") == want_mask, "masks %r want %x" % (f["masks"], want_mask))
+    g(ctypes.c_int, "calls").value = 0
+    lib.pack_sinput()
+    check(g(ctypes.c_int, "calls").value == 1, "no reply without a request")
+
+    check(g(ctypes.c_int, "l2_bad").value == 0 and g(ctypes.c_int, "l2_cid").value == 4,
+          "replies go as ATT notifications on the ATT channel")
+
+    # --- the start of a connection: unprompted features replies once the host's MTU exchange raises the MTU -------
+    def passes(n, mtu=None):
+        """n passes; mtu sets the MTU before the first (23: a new connection). Passes that sent a reply."""
+        if mtu is not None:
+            g(ctypes.c_uint16, "EFF_MTU").value = mtu
+        got = []
+        for i in range(n):
+            g(ctypes.c_int, "calls").value = 0
+            lib.pack_sinput()
+            got += [i for c in range(min(g(ctypes.c_int, "calls").value, 4)) if sent(c)[1] == 0x19]
+        return got
+    mtu = lambda: g(ctypes.c_uint16, "EFF_MTU").value
+    reset()
+    g(ctypes.c_uint16, "EFF_MTU").value = 0            # boot: the MTU not set yet, the reply count holds code (0x65)
+    g(ctypes.c_uint8, "LINK").value = 0
+    g(ctypes.c_uint8, "REPLIES").value = 0x65
+    g(ctypes.c_uint8, "TICK").value = 0
+    check(passes(40) == [] and mtu() == 0 and g(ctypes.c_uint8, "LINK").value == 1 and g(ctypes.c_uint8, "REPLIES").value == 0,
+          "boot: no reply and the MTU left alone until an exchange")
+    got = passes(4 * 8 + 1, mtu=72)
+    check(got == [7, 15, 23, 31], "the exchange: a burst from then on %r" % got)
+    reset()
+    g(ctypes.c_uint8, "LINK").value = 0                # boot with the MTU already above 23: still a burst
+    g(ctypes.c_uint8, "REPLIES").value = 0x65
+    g(ctypes.c_uint8, "TICK").value = 0
+    check(passes(9) == [8], "boot covered by LINK")
+    reset()
+    check(passes(20, mtu=23) == [] and mtu() == 23, "a new connection: nothing before the exchange, the MTU untouched")
+    g(ctypes.c_uint8, "TICK").value = 7
+    g(ctypes.c_uint16, "EFF_MTU").value = 72           # the host's exchange
+    g(ctypes.c_int, "calls").value = 0
+    lib.pack_sinput()
+    conn, h, v = sent(0)
+    check((conn, h, len(v)) == (0x40, 0x19, 63) and sdl.features(sdl.read(2, v))["type"] == 3,
+          "the exchange: the features reply on the next pass")
+    got = passes(400)
+    check(len(got) == 39 and g(ctypes.c_uint8, "REPLIES").value == 40, "40 in all: %d more" % len(got))
+    check(passes(100) == [], "then none")
+    check(passes(100, mtu=72) == [] and mtu() == 72, "a second exchange changes nothing")
+    g(ctypes.c_uint8, "TICK").value = 0
+    check(passes(16, mtu=23) == [] and passes(16, mtu=72) == [7, 15] and g(ctypes.c_uint8, "REPLIES").value == 2,
+          "the next connection, a new burst after its exchange")
+    nr = (ctypes.c_int * 2).in_dll(lib, "notify_ret")
+    nr[0] = 0x80                                       # no connection: the L2CAP send refuses
+    passes(64)
+    check(g(ctypes.c_uint8, "REPLIES").value == 3 and g(ctypes.c_uint8, "PENDING").value == 1,
+          "refused replies are not counted: the burst waits for the connection")
+    nr[0] = 0
+    g(ctypes.c_uint8, "LL_BUSY").value = 1
+    g(ctypes.c_int, "l2_calls").value = 0
+    lib.pack_sinput()
+    check(g(ctypes.c_int, "l2_calls").value == 0 and g(ctypes.c_uint8, "PENDING").value == 1, "no reply sent while busy")
+    g(ctypes.c_uint8, "LL_BUSY").value = 0
+    check(passes(1) == [0] and g(ctypes.c_uint8, "PENDING").value == 0, "the waiting reply goes first")
+    reset()
+    check(passes(200) == [], "no burst on a connection whose burst is over")
+    reset()
+    check(write([0x02] + [0] * 46) == 0 and passes(1) == [0], "Steam's request is still answered")
+    reset()
+    check(write([0x02] + [0] * 46) == 0 and passes(5, mtu=23) == [] and g(ctypes.c_uint8, "PENDING").value == 1
+          and passes(1, mtu=72) == [0], "a request before the exchange is answered right after it")
+
+    # --- a long write: the request before the MTU exchange --------------------------------------------------------
+    check(g(ctypes.c_uint32, "PREP_BUF").value == 0x8407E0 and g(ctypes.c_uint16, "PREP_SIZE").value == 64,
+          "prepare-write buffer set")
+    check(9 + 47 <= 64 - 2, "SDL's request fits the stack's prepare-write check")
+    reset()
+    n = 3 + 47                                    # as the stack assembles it: first piece's header (opcode 0x16), value at [9]
+    pkt = bytes([0, 0, n & 0xff, n >> 8, 4, 0, 0x16, 0x21, 0x00, 0x02]) + bytes(46)
+    check(lib.sinput_write((ctypes.c_uint8 * len(pkt)).from_buffer_copy(pkt)) == 0, "assembled write accepted")
+    check(g(ctypes.c_uint8, "PENDING").value == 1, "features request from a long write")
+
+    # --- rumble ---------------------------------------------------------------------------------------------------
+    for l, r, want in ((0, 0, (0, 0, 1)), (255, 0, (255, 0, 255)), (0, 1, (0, 1, 255)), (200, 100, (200, 100, 255))):
+        reset()
+        check(write([0x01, 2, l, 0, r, 0] + [0] * 41) == 0, "rumble accepted")
+        mc = g(ctypes.c_int, "motor_calls").value
+        args = tuple(g(ctypes.c_uint32 * 3, "motor_args"))
+        check(mc == 1 and args == want, "rumble %d %d -> %r (%d calls)" % (l, r, args, mc))
+    for v in ([0x01, 1, 255, 0, 255, 0] + [0] * 41, [0x01, 2, 255], [0x01], [], [0x05] + [0] * 46):
+        reset()
+        check(write(v) == 0 and g(ctypes.c_int, "motor_calls").value == 0, "ignored %r" % v[:4])
+        check(g(ctypes.c_uint8, "PENDING").value == 0, "no features request from %r" % v[:4])
+
+    print("%d cases, %s" % (len(cases), "FAILED %d" % fails if fails else "all passed"))
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

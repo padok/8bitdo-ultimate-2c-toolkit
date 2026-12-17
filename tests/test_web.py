@@ -532,12 +532,14 @@ class WebTest(unittest.TestCase):
         self.assertTrue(data["known"])
         self.assertEqual(data["recipes"], ["bt_xbox", "cable_360"])
         self.assertIn("Xbox Series X|S controller over Bluetooth", " ".join(data["titles"]))
-        self.assertEqual(data["names"], {"bt_xbox": {"label": "Bluetooth name", "default": "8BitDo Ultimate 2C (X/S)", "max": 27, "held": "8BitDo Ultimate 2C (X/S)"},
-                                         "cable_360": {"label": "Name over cable", "default": "8BitDo Ultimate 2C Wireless Controller", "max": 38, "held": "8BitDo Ultimate 2C Wireless Controller"}})
+        self.assertEqual(data["names"], {"bt_sinput": {"label": "Bluetooth name", "default": "8BitDo Ultimate 2C (SInput)", "max": 27, "held": None},
+                                         "bt_xbox": {"label": "Bluetooth name", "default": "8BitDo Ultimate 2C (X/S)", "max": 27, "held": "8BitDo Ultimate 2C (X/S)"},
+                                         "cable_360": {"label": "Name over cable", "default": "8BitDo Ultimate 2C Wireless Controller", "max": 38, "held": "8BitDo Ultimate 2C Wireless Controller"},
+                                         "home_hold": {"label": "Home hold", "default": "2.5 s", "max": 14, "held": None}})
         self.assertEqual((data["version"], data["version_from"]), (1.09, "update record"))
         self.assertEqual((data["pending"], data["boot_identity"]), (False, None))
         self.assertEqual([(t["key"], t["on"]) for t in data["tweaks"]],
-                         [("bt_xbox", True), ("bt_rumble", False), ("bt_rumble_long", False), ("cable_360", True), ("dim_leds", False), ("battery_alerts", False), ("settings", False), ("fixes", False), ("stick_precision", False), ("cpu_rest", False), ("fast_scan", False), ("ble_fast", False), ("multi_host", False), ("ring", False)])
+                         [("bt_xbox", True), ("bt_rumble", False), ("bt_rumble_long", False), ("cable_360", True), ("dim_leds", False), ("battery_alerts", False), ("settings", False), ("home_hold", False), ("idle_sticks", False), ("idle_reconnect", False), ("stick_precision", False), ("cpu_rest", False), ("fast_scan", False), ("ble_fast", False), ("multi_host", False), ("ring", False)])
 
     def test_firmware_endpoint_in_update_mode_names_the_backup_restore_uses(self):
         flash = controller_flash()

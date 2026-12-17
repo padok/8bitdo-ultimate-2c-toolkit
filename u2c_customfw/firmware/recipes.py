@@ -5,6 +5,7 @@ No 8BitDo bytes live here: an edit's stock content is known only by its SHA-256 
 bank A by the hash of stock with every edit region zeroed. Addresses are image addresses (flash = image).
 """
 import hashlib
+import re
 import struct
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -31,6 +32,10 @@ SETTINGS_FLAG = 0x18FF1
 REST_FLAG = 0x18FF2
 LONG_RUMBLE_CODE = (0x1734C, 0x173C0)  # the stock Report Map: unused once bt_xbox points the Report Map attribute at its own
 LOG_CODE = (0x9964, 0x9A6C, 0x9CAC)  # the battery log's code (1.1's is 264 bytes, 1.2's 260), then the zeros up to the end of the dead subtraction
+SINPUT_NAME = b"8BitDo Ultimate 2C (SInput)"   # as long as 8BitDo's, so the name's lengths stay stock
+SINPUT_WRITE = 0xBA6C                  # sinput_write, in the packer slot after pack_sinput (sinput.ld checks it)
+SINPUT_TABLES = 0x182D8                # its tables, in the Report Map region after the SInput Report Map
+SINPUT_RX = (0x731C, 0x7378)           # dead RAM code (run 0x131c, never called): the L2CAP reassembly buffer, 80 bytes
 STICK_THRESHOLD = 14  # stock's is 20; noise at rest spans about 25 counts, and 14 lets it through about once every 2 s
 
 
@@ -74,6 +79,7 @@ class Recipe:
     requires_group: str | None = None  # one recipe of this group must be installed too
     earlier_form_of: str | None = None  # how an earlier version installed that recipe: recognised, not installable
     name: NameSlot | None = None
+    experimental: bool = False  # untested on hardware: installable by name (CLI), not offered on the page
 
 
 @dataclass(frozen=True)
@@ -110,6 +116,28 @@ def _read_bt_name(region: bytes) -> str | None:   # the GATT name: the text, the
     return text if valid_name(text, OLD_NAME_LEN) else None
 
 
+HOME_CFG = 0x7768   # the immediate of home_task's "tmovs r4, #cfg" (hook.s home_cfg): the Home hold chosen at install
+HOME_STOCK = "2.5 s"
+
+
+def home_hold_byte(text: str) -> bytes:
+    """The Home hold choice as home_task's byte: "6.0 s" or "6.0 s, restart" (other input restarts the hold), 1.0-6.3 s.
+    Stock's 2.5 s is written as 0, which home_task reads as stock's time."""
+    m = re.fullmatch(r"(\d)\.(\d) s(, restart)?", text) if isinstance(text, str) else None
+    tenths = m and int(m[1]) * 10 + int(m[2])
+    if not m or not 10 <= tenths <= 63:
+        raise RecipeError(f"The Home hold must be 1.0 s to 6.3 s, as “6.0 s” or “6.0 s, restart”, not {text!r}.")
+    return bytes([(0 if tenths == 25 else tenths) << 2 | (2 if m[3] else 0)])
+
+
+def _read_home_hold(region: bytes) -> str | None:
+    b = region[0]
+    if b & 1 or 0 < b >> 2 < 10:   # bit 0 unused; 1-9 never written
+        return None
+    tenths = b >> 2 or 25
+    return f"{tenths // 10}.{tenths % 10} s" + (", restart" if b & 2 else "")
+
+
 def _read_usb_string(region: bytes) -> str | None:   # a string descriptor, then zeros
     n = region[0]
     if region[1] != 3 or n % 2 or not 4 <= n <= len(region) or region[n:] != bytes(len(region) - n):
@@ -126,8 +154,9 @@ def _make() -> dict[str, Recipe]:
     scan_name = lambda n: bytes([len(n) + 1, 9]) + n.encode().ljust(OLD_NAME_LEN, b"\0")
     cable_name = lambda n: _usb_string(n).ljust(0x4E, b"\0")
 
-    def named(addr, text, **kw):
-        return Edit(addr, text(DEFAULT_NAMES[addr]), text=text, **kw)
+    def named(addr, text, default=None, **kw):
+        return Edit(addr, text(default or DEFAULT_NAMES[addr]), text=text, **kw)
+    sinput = SINPUT_NAME.decode()
     return {r.key: r for r in (
         Recipe("bt_xbox", "Xbox Series X|S controller over Bluetooth", (), (
             Edit(PACKER_SLOT[0], _blob("packer.bin").ljust(slot, b"\0")),
@@ -143,7 +172,30 @@ def _make() -> dict[str, Recipe]:
             named(0x17488, lambda n: _u32(len(n))),               # ... and its length
             named(0x17254, scan_name, accepts=(bytes([len(OLD_NAME) + 1, 9]) + OLD_NAME + pad,)),  # scan response name
             named(0xA214, lambda n: bytes([len(n) + 2, 0xA1])),   # scan response length immediate
-        ), name=NameSlot("Bluetooth name", NAME.decode(), OLD_NAME_LEN, (0x172DC, OLD_NAME_LEN), _read_bt_name)),
+        ), group="bt_mode", name=NameSlot("Bluetooth name", NAME.decode(), OLD_NAME_LEN, (0x172DC, OLD_NAME_LEN), _read_bt_name)),
+        # SInput (2e8a:10c6) over Bluetooth, for SDL's SInput driver (firmware-src/sinput.c); experimental: works with Steam on a Steam Deck,
+        # where Steam's SDL 3b2bc951 (Oct 2026) still falls back to its generic mapping on about half of the reconnects.
+        # The same regions as bt_xbox where both write, so the two are one group; rumble comes with it.
+        Recipe("bt_sinput", "SInput gamepad over Bluetooth (experimental)", (), (
+            Edit(PACKER_SLOT[0], _blob("sinput.bin").ljust(slot, b"\0")),   # pack_sinput and sinput_write
+            Edit(0x18274, (_blob("sinput-map.bin").ljust(SINPUT_TABLES - 0x18274, b"\0") + _blob("sinputdata.bin"))
+                 .ljust(len(_blob("report-map.bin")), b"\0")),       # the Report Map, then pack_sinput's tables
+            Edit(0x177A0, _u32(len(_blob("sinput-map.bin")))),       # Report Map attribute: length
+            Edit(0x177A8, _u32(0x18274)),                            # ... and value pointer
+            Edit(0x17764, _u32(SINPUT_WRITE | 1)),                   # output report (ID 3, 47 bytes) write callback
+            Edit(0x173C0, bytes.fromhex("028a2ec6100100")),          # PnP ID: USB-IF, 2e8a:10c6, v0001
+            Edit(0x18098, bytes.fromhex("0302")),                    # output report reference: ID 3, output
+            Edit(0x172C0, bytes.fromhex("c403")),                    # GAP appearance: gamepad
+            named(0x172DC, bt_name, sinput),                         # GATT device name ...
+            named(0x17488, lambda n: _u32(len(n)), sinput),          # ... and its length (stock's for the default name)
+            named(0x17254, scan_name, sinput),                       # scan response name
+            named(0xA214, lambda n: bytes([len(n) + 2, 0xA1]), sinput),   # scan response length immediate (stock's too)
+            Edit(0x181A4, (72).to_bytes(2, "little")),               # ATT MTU the controller accepts: 72, not 23 (the 63-byte reply)
+            Edit(0xA17A, bytes([0x50, 0xA1])),                       # L2CAP reassembly buffer size: 80, not 32 (the 47-byte command) ...
+            Edit(0xA264, _u32(0x840000 + SINPUT_RX[0] - 0x6000)),    # ... at RAM 0x84131c instead of 0x8436c0, whose next byte is in use
+            Edit(SINPUT_RX[0], bytes(SINPUT_RX[1] - SINPUT_RX[0])),
+        ), group="bt_mode", experimental=True,
+           name=NameSlot("Bluetooth name", SINPUT_NAME.decode(), OLD_NAME_LEN, (0x172DC, OLD_NAME_LEN), _read_bt_name)),
         Recipe("bt_rumble", "Rumble over Bluetooth", ("bt_xbox",), (
             Edit(0x18390, _blob("rumble.bin").ljust(0x70, b"\0"),
                  accepts=(_blob("rumble02.bin").ljust(0x70, b"\0"), _blob("rumble03.bin").ljust(0x70, b"\0"))),
@@ -175,7 +227,7 @@ def _make() -> dict[str, Recipe]:
             Edit(0x7640, bytes(0x90)),                           # dead RAM code, now the ring's and settings' state
             Edit(0x76D0, level.to_bytes(2, "little")),           # the level installed
             Edit(RING_CODE[0], _blob(f"ringtail{form}.bin").ljust(RING_CODE[1] - RING_CODE[0], b"\xff"),
-                 accepts=() if form else tuple(_blob(f).ljust(RING_CODE[1] - RING_CODE[0], b"\xff") for f in ("ringtail10.bin", "ringtail12b.bin"))),   # 1.0-1.1.1's (alerts at 15 % and 5 %), 1.2 beta's (no battery command)
+                 accepts=() if form else tuple(_blob(f).ljust(RING_CODE[1] - RING_CODE[0], b"\xff") for f in ("ringtail10.bin", "ringtail12b.bin", "ringtail131.bin"))),   # 1.0-1.1.1's (alerts at 15 % and 5 %), 1.2 beta's (no battery command), 1.3.1's (the buzz setting a whole byte)
         ), "ring", earlier_form_of=key if form else None)
             for form, at in (("", ""), ("03", "@0.3")) for key, title, level in RING_LEVELS),
         *(Recipe(f"{key}@0.2", title, (), (
@@ -199,9 +251,28 @@ def _make() -> dict[str, Recipe]:
             Edit(0x7210, _blob("sram.bin").ljust(0xC0, b"\0")),   # scan_hook, run from RAM at 0x1210 (dead RAM code)
             Edit(SETTINGS_FLAG, b"\1"),                          # the code is there with any Home ring level: this says it's in use
         ), requires_group="ring"),
+        # the hold time and the restart are chosen at install, a byte in home_task's code: the same in every mode, no setting.
+        # It needs settings for the RAM its count is kept in (S.home_count).
+        Recipe("home_hold", "Home hold time", ("settings",), (
+            Edit(0xA478, _blob("hhome.bin")),                    # the main loop's 100 ms call to the Home hold check, now home_task
+            Edit(0x7764, _blob("home.bin")[:HOME_CFG - 0x7764]), # home_task, run from RAM at 0x1764 (dead RAM code after main_tick) ...
+            Edit(HOME_CFG, home_hold_byte(HOME_STOCK), text=home_hold_byte),   # ... its choice ...
+            Edit(HOME_CFG + 1, _blob("home.bin")[HOME_CFG + 1 - 0x7764:]),     # ... and the rest
+        ), requires_group="ring", name=NameSlot("Home hold", HOME_STOCK, 14, (HOME_CFG, 1), _read_home_hold)),
+        # Fixes, both parts or one (group "idle": the main loop's idle call has one entry per choice, settings.c idle_mode).
         Recipe("fixes", "Fixes", (), (
-            Edit(0xA480, _blob("hidletask.bin")),                # sticks count as activity; a lost connection searches for its full time
+            Edit(0xA480, _blob("hidletask.bin"),                 # sticks count as activity; a lost connection searches for its full time
+                 accepts=(_blob("hidletask131.bin"),)),          # 1.3.1's, before the split, when idle_task was the only entry
             Edit(0xEA88, _blob("hunplug.bin")),                  # unplugging in the Bluetooth position restarts, to find the Mac at once
+        ), group="idle", requires_group="ring"),
+        Recipe("idle_sticks", "Sticks keep it awake", (), (
+            Edit(0xA480, _blob("hidlesticks.bin")),
+        ), group="idle", requires_group="ring"),
+        Recipe("idle_reconnect", "Faster reconnect", (), (
+            Edit(0xA480, _blob("hidlereconnect.bin")),
+            Edit(0xEA88, _blob("hunplug.bin")),
+        ), group="idle", requires_group="ring"),
+        Recipe("ota_block", "Bluetooth firmware updates closed", (), (   # with every Home ring install, never shown (Fixes had it before)
             Edit(0x178CC, _blob("hota.bin")),                    # the unencrypted Bluetooth firmware update's write handler
         ), requires_group="ring"),
         Recipe("stick_precision", "Finer stick movement", (), (
@@ -307,8 +378,9 @@ def build(stock: bytes, keys, stock_sha256=None, region_sha256=None, remainder_s
         if RECIPES[k].requires_group and not any(RECIPES[o].group == RECIPES[k].requires_group for o in keys):
             raise RecipeError(f"{k} needs a Home ring level")
     groups = [RECIPES[k].group for k in keys if RECIPES[k].group]
-    if len(groups) != len(set(groups)):
-        raise RecipeError("choose only one Home ring level")
+    dup = next((g for g in groups if groups.count(g) > 1), None)
+    if dup:
+        raise RecipeError({"ring": "choose only one Home ring level", "idle": "choose Fixes or one of its parts, not both"}.get(dup, "choose only one Bluetooth mode"))
     for k, text in names.items():
         slot = RECIPES[k].name if k in RECIPES else None
         if slot is None or k not in keys:
@@ -374,8 +446,15 @@ def identify(bank_a: bytes, stock_sha256=None, region_sha256=None, remainder_sha
     plain = {k: [x for x in (edit_state(e) for e in r.edits if e.superseded_by is None) if x != "any"] for k, r in RECIPES.items()}
     present = {k for k, s in plain.items() if s and all(x == "new" for x in s)}
     chosen = {RECIPES[k].group for k in present} - {None}
+    def excluded(k):   # another option of its group is installed, or of a recipe it needs: its regions are that option's
+        r = RECIPES[k]
+        return (r.group in chosen and k not in present) or any(excluded(n) for n in r.requires)
+    owned = [(e.addr, e.addr + e.size) for k in present for e in RECIPES[k].edits]
+    free = lambda e: not any(a < e.addr + e.size and e.addr < b for a, b in owned)
     for k, r in RECIPES.items():
-        if r.group in chosen and k not in present:  # the group's other options share regions with the installed one
+        if excluded(k):  # the group's other options share regions with the installed one; any region of theirs it
+            if any(edit_state(e) not in ("stock", "any") for e in r.edits if free(e)):   # doesn't own must be stock
+                return State(False)
             continue
         s = plain[k] + [x for x in (edit_state(e) for e in r.edits if e.superseded_by is not None and e.superseded_by not in present) if x != "any"]
         if "other" in s or ("new" in s and "stock" in s):
