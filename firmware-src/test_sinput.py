@@ -11,7 +11,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STUBS = r"""
 typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32;
 u32 BTN; u16 LX, LY, RX, RY, LT, RT; u8 PCT, FULL, PD, PENDING;
-u32 PREP_BUF; u16 PREP_SIZE; u16 EFF_MTU; u8 LL_BUSY, LINK, REPLIES, TICK;
+u32 PREP_BUF; u16 PREP_SIZE; u16 EFF_MTU; u8 LL_BUSY, RUN[3]; u8 UNIT_ID[6];
 u32 RING_CODE; u8 RING_INIT;
 int notify_ret[2];              /* what a send returns: [0] handle 0x19, [1] handle 0x1d */
 #include "settings.h"
@@ -68,6 +68,29 @@ SDL_NAME = dict(a="a", b="b", x="x", y="y", l3="leftstick", r3="rightstick", lb=
                 start="start", select="back", home="guide", r4="paddle3", star="paddle1", l4="paddle4", square="paddle2")
 
 
+UNIT = bytes(range(0x31, 0x41))     # a flash chip's 16-byte unique ID (made up)
+
+
+def stock_unit_id(uid):
+    """What stock keeps at 0x8439d8 from the flash chip's 16-byte unique ID (0xf87c at boot, read by 0xff9c/0xff38 with
+    command 0x4b): bytes 0-5 of the halves XORed, then bytes 6-7 of the halves XORed and added to the last two."""
+    i = [uid[k] ^ uid[k + 8] for k in range(6)]
+    i[4] = (i[4] + (uid[14] ^ uid[6])) & 0xff
+    i[5] = (i[5] + (uid[15] ^ uid[7])) & 0xff
+    return bytes(i)
+
+
+def stock_first_address(unit_id):
+    """The address stock gives a blank address sector (0xd698, saved to 0x76000), little-endian as stored. Every
+    pairing after that adds one to it (0xd724), so the address in the sector moves but this one does not."""
+    return bytes([unit_id[2] ^ unit_id[5], unit_id[1] ^ unit_id[4], unit_id[0] ^ unit_id[3], 0xd8, 0x17, 0xe4])
+
+
+def bluetoothctl(addr):
+    """An address (little-endian, as the controller stores it) as bluetoothctl and BlueZ show it."""
+    return ":".join("%02X" % b for b in reversed(addr))
+
+
 def build():
     d = tempfile.mkdtemp(prefix="sinput-test-")
     with open(os.path.join(d, "stubs.c"), "w") as f:
@@ -111,7 +134,8 @@ class Sdl:
         f = dict(version=d[0] | d[1] << 8, rumble=bool(d[2] & 1), leds=bool(d[2] & 2), accel=bool(d[2] & 4),
                  gyro=bool(d[2] & 8), lstick=bool(d[2] & 0x10), rstick=bool(d[2] & 0x20), ltrig=bool(d[2] & 0x40),
                  rtrig=bool(d[2] & 0x80), touch=bool(d[3] & 1), type=d[4], face=d[5] >> 5, sub=d[5] & 0x1f,
-                 poll_us=d[6] | d[7] << 8, masks=list(d[12:16]), touchpads=d[16])
+                 poll_us=d[6] | d[7] << 8, masks=list(d[12:16]), touchpads=d[16],
+                 serial="%.2x-%.2x-%.2x-%.2x-%.2x-%.2x" % tuple(d[18:24]))
         return f
 
     def state(self, pkt):
@@ -205,7 +229,9 @@ class Sdl:
 
 def main():
     lib = build()
-    g = lambda t, n: t.in_dll(lib, n)
+    run_at = dict(LINK=0, REPLIES=1, TICK=2)            # sinput.c's RUN bytes (0x8407dc-0x8407de)
+    run = ctypes.addressof((ctypes.c_uint8 * 3).in_dll(lib, "RUN"))
+    g = lambda t, n: t.from_address(run + run_at[n]) if n in run_at else t.in_dll(lib, n)
     fails = 0
 
     def check(cond, msg):
@@ -245,6 +271,11 @@ def main():
         lib.set_vibration(0xFF, 0, 0)   # no Settings tweak: blank flash at 0x18ff1
         g(ctypes.c_uint32, "RING_CODE").value = 0xFFFFFFFF   # no Home ring tweak
         g(ctypes.c_uint8, "RING_INIT").value = 0
+        set_unit(UNIT)
+
+    def set_unit(uid):
+        """A controller whose flash chip has this unique ID: what stock leaves at 0x8439d8 at boot."""
+        (ctypes.c_uint8 * 6).in_dll(lib, "UNIT_ID")[:] = list(stock_unit_id(uid))
 
     def sent(i):
         n = g(ctypes.c_int * 4, "n_len")[i]
@@ -324,6 +355,29 @@ def main():
     for k, bit in SINPUT_BIT.items():
         want_mask |= 1 << bit
     check(int.from_bytes(bytes(f["masks"]), "little") == want_mask, "masks %r want %x" % (f["masks"], want_mask))
+    check(v[25:] == bytes(len(v) - 25), "the reply is zero after the serial")
+
+    # --- the serial: Steam's id for the controller (SDL: data[18..23] as "%.2x-..."; all zeros give every 2C one id) --
+    def serial_of(uid):
+        reset()
+        set_unit(uid)
+        check(write([0x02] + [0] * 46) == 0, "write accepted")
+        g(ctypes.c_int, "calls").value = 0
+        lib.pack_sinput()
+        conn, h, v = sent(0)
+        check(h == 0x19 and len(v) == 63, "a features reply")
+        return sdl.features(sdl.read(2, v))["serial"]
+    want = bluetoothctl(stock_first_address(stock_unit_id(UNIT))).lower().replace(":", "-")
+    check(serial_of(UNIT) == want, "serial %s: want the first address %s" % (serial_of(UNIT), want))
+    check(serial_of(UNIT).startswith("e4-17-d8-"), "the serial reads as an 8BitDo address, data[18] first")
+    units = [bytes(rng.randrange(256) for _ in range(16)) for _ in range(200)]
+    serials = [serial_of(u) for u in units]
+    check(all(s == bluetoothctl(stock_first_address(stock_unit_id(u))).lower().replace(":", "-")
+              for s, u in zip(serials, units)), "every unit's serial is its first address")
+    check(len(set(serials)) == len(units), "200 units, %d serials" % len(set(serials)))
+    check(serial_of(units[0]) != serial_of(units[1]), "two controllers, two serials")
+    check(serial_of(units[0]) == serials[0], "the same controller, the same serial")
+    unit_serial = serial_of(UNIT)
 
     # --- what SDL makes of it: the mapping string from the reply, then each 2C button through a state report ---------
     keep, version = Sdl.setup(f)
@@ -399,6 +453,7 @@ def main():
     conn, h, v = sent(0)
     check((conn, h, len(v)) == (0x40, 0x19, 63) and sdl.features(sdl.read(2, v))["type"] == 3,
           "the exchange: the features reply on the next pass")
+    check(sdl.features(sdl.read(2, v))["serial"] == unit_serial, "unprompted replies carry the serial too")
     got = passes(400)
     check(len(got) == 39 and g(ctypes.c_uint8, "REPLIES").value == 40, "40 in all: %d more" % len(got))
     check(passes(100) == [], "then none")

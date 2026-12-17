@@ -33,8 +33,8 @@ REST_FLAG = 0x18FF2
 LONG_RUMBLE_CODE = (0x1734C, 0x173C0)  # the stock Report Map: unused once bt_xbox points the Report Map attribute at its own
 LOG_CODE = (0x9964, 0x9A6C, 0x9CAC)  # the battery log's code (1.1's is 264 bytes, 1.2's 260), then the zeros up to the end of the dead subtraction
 SINPUT_NAME = b"8BitDo Ultimate 2C (SInput)"   # as long as 8BitDo's, so the name's lengths stay stock
-SINPUT_WRITE = 0xBA68                  # sinput_write, in the packer slot after pack_sinput (sinput.ld checks it)
-SINPUT_TABLES = 0x182D8                # its tables, in the Report Map region after the SInput Report Map
+SINPUT_WRITE = 0xBA30                  # sinput_write, in the packer slot after pack_sinput (sinput.ld checks it)
+SINPUT_TABLES = 0x182D8                # sinput_link, in the Report Map region after the SInput Report Map
 SINPUT_RX = (0x731C, 0x7378)           # dead RAM code (run 0x131c, never called): the L2CAP reassembly buffer, 80 bytes
 STICK_THRESHOLD = 14  # stock's is 20; noise at rest spans about 25 counts, and 14 lets it through about once every 2 s
 
