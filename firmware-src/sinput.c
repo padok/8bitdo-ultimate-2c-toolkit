@@ -2,7 +2,8 @@
 /* SInput over Bluetooth (Ultimate 2C, firmware 1.09): the controller as an SInput gamepad (2e8a:10c6), the protocol
  * SDL's HIDAPI SInput driver speaks (libsdl-org/SDL src/joystick/hidapi/SDL_hidapi_sinput.c; report layout from
  * HandHeldLegend/SINPUT-LIB-HID, MIT-0). Replaces the stock BLE packer at image 0xb908 in place, like pack_xbox; its
- * one caller (0xa2e4) is unchanged. All of this tweak's code and data live in that slot.
+ * one caller (0xa2e4) is unchanged. This tweak's code and data live in that slot, the Report Map region's tail and
+ * the stock Report Map (sinput.ld).
  *
  * GATT, unchanged except for the output report reference (ID 3) and the write callback: handle 0x1d is input report 1
  * (the state), handle 0x19 input report 2 (command replies; stock declares it but never sends on it), handle 0x21 the
@@ -46,11 +47,12 @@
  * exchange, so 23 means a new connection; LINK (0x8407dc, 0 at boot) covers the first. The reply count and a pass count
  * are the next two bytes of that dead run (0x8407dd, 0x8407de; the first holds code at boot, so the start clears it).
  * Build: build.sh (tc32); test: test_sinput.py (native, -DHOST). */
-typedef unsigned char u8;
-typedef unsigned short u16;
-typedef unsigned int u32;
+#include "settings.h"	/* u8 u16 u32, and the Settings tweak's state for the Vibration strength */
 
 #ifdef HOST
+extern struct settings SETTINGS_RAM;
+extern u8 SETTINGS_FLAG;
+#define SET SETTINGS_RAM
 extern u32 BTN;
 extern u16 LX, LY, RX, RY, LT, RT;
 extern u8 PCT, FULL, PD, PENDING;
@@ -58,6 +60,8 @@ extern u32 PREP_BUF;
 extern u16 PREP_SIZE;
 extern u16 EFF_MTU;
 extern u8 LL_BUSY, LINK, REPLIES, TICK;
+extern u32 RING_CODE;
+extern u8 RING_INIT;
 #else
 #define BTN (*(volatile u32 *)0x84342c)
 #define LX (*(volatile u16 *)0x8433ec)
@@ -77,6 +81,10 @@ extern u8 LL_BUSY, LINK, REPLIES, TICK;
 #define LINK (*(volatile u8 *)0x8407dc)       /* dead RAM code byte, 0 at boot, then 1 */
 #define REPLIES (*(volatile u8 *)0x8407dd)    /* unprompted replies sent on this connection */
 #define TICK (*(volatile u8 *)0x8407de)       /* passes, for their spacing */
+#define SETTINGS_FLAG (*(volatile u8 *)0x18ff1) /* 1 when the Settings tweak is installed (blank 0xff otherwise) */
+#define SET (*(struct settings *)0x841680)      /* its state (settings.c), valid only then */
+#define RING_CODE (*(volatile u32 *)0x18400)    /* blank if the Home ring tweak isn't installed */
+#define RING_INIT (*(volatile u8 *)0x841640)     /* its state's init (packer.c), valid only then */
 #endif
 #define BURST 40	/* unprompted features replies per connection, ~35 ms apart: ~1.5 s */
 #define PREP_RAM 0x8407e0	/* dead RAM code run 0x7dc-0x84c: 64 bytes for the prepare-write buffer */
@@ -127,10 +135,19 @@ static u32 trig(u32 v) /* u8 0-255 -> s16 bits, -32768 released */
 	return ((v & 0xff) * 257) ^ 0x8000;
 }
 
+/* L4 and R4 are Steam paddles (P3, P1) here: once the Home ring is up (init 1), init 2 tells its L4 + R4 chord to leave
+ * the level alone (main_poll, packer.c). Only with the ring's code installed: without it 0x841640 isn't its state. */
+__attribute__((noinline, section(".sinputrumble"))) void ring_paddles(void)
+{
+	if (RING_CODE != 0xffffffff && RING_INIT == 1)
+		RING_INIT = 2;
+}
+
 /* Every pass, before the reports: the unprompted replies (see the top). In the tables region after the tables (sinput.ld),
  * as the packer slot is nearly full. */
 __attribute__((noinline, section(".sinputcode"))) void sinput_link(void)
 {
+	ring_paddles();
 	if (EFF_MTU <= 23 || !LINK) {	/* a new connection before the host's MTU exchange (the stack resets the MTU to 23
 					 * at 0x14528): a new burst once the exchange raises it; !LINK only guards the first pass
 					 * after boot */
@@ -175,22 +192,33 @@ int pack_sinput(void)
 	return ret;
 }
 
-/* The output report's write callback (0x17764). Telink's ATT write: L2CAP length at [2..3], value from [9]. Rumble
- * as upstream's rumble_write: the main loop's motor_set(0, 0, 0) in Bluetooth mode only lands once a hold has run out,
- * so a strength gets the longest hold (2.55 s; SDL sends rumble again every 2 s while it lasts) and a stop hold 1. */
+/* Rumble as upstream's rumble_write: the main loop's motor_set(0, 0, 0) in Bluetooth mode only lands once a hold has
+ * run out, so a strength gets the longest hold (2.55 s; SDL sends rumble again every 2 s while it lasts) and a stop
+ * hold 1. With the Settings tweak, the Vibration strength scales both motors as game_motor (settings.c) does for Xbox
+ * mode: each of the game's 0-255 steps is kept, times the percentage. In the stock Report Map region 0x1734c (sinput.ld),
+ * which SInput doesn't use (its Report Map attribute points at 0x18274), as the packer slot is full. */
+__attribute__((noinline, section(".sinputrumble"))) void sinput_rumble(u32 l, u32 r)
+{
+	u32 hold = l | r ? 255 : 1;
+
+	if (SETTINGS_FLAG == 1 && SET.loaded) {
+		l = l * SET.f[F_VIBRATION] / 100;
+		r = r * SET.f[F_VIBRATION] / 100;
+	}
+	motor_set(l, r, hold);
+}
+
+/* The output report's write callback (0x17764). Telink's ATT write: L2CAP length at [2..3], value from [9]. */
 int sinput_write(u8 *p)
 {
 	u8 *v = p + 9;
-	u32 n = p[2] | p[3] << 8, l, r;
+	u32 n = p[2] | p[3] << 8;
 
 	if (n < 3 + 1)
 		return 0;
 	if (v[0] == 0x02)
 		PENDING = 1;
-	else if (v[0] == 0x01 && n >= 3 + 6 && v[1] == 2) {
-		l = v[2] < RUMBLE_CAP ? v[2] : RUMBLE_CAP;
-		r = v[4] < RUMBLE_CAP ? v[4] : RUMBLE_CAP;
-		motor_set(l, r, l | r ? 255 : 1);
-	}
+	else if (v[0] == 0x01 && n >= 3 + 6 && v[1] == 2)
+		sinput_rumble(v[2] < RUMBLE_CAP ? v[2] : RUMBLE_CAP, v[4] < RUMBLE_CAP ? v[4] : RUMBLE_CAP);
 	return 0;
 }

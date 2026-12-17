@@ -6,6 +6,7 @@
 | Rumble over Bluetooth | Rumble works over Bluetooth (the original firmware switches the motors off in that mode). Needs the Xbox tweak as it uses its profile. In rare cases it could make the controller stop responding. This hasn't been observed. |
 | Long rumble over Bluetooth | An Xbox rumble request gives a duration of at most 2.55 s and a loop count: the duration, then loop-count times more. Rumble over Bluetooth ignores the loop count, and Android's driver for the Xbox pad (hid-microsoft) sends a long rumble once, with the longest duration and loop count, and nothing more until the strength changes, so on Android a long rumble stopped after 2.55 s. With this tweak the loop count is honoured as on an Xbox controller: duration × (loop count + 1), at most 652.8 s. The next request, the controller's own buzzes and a disconnection end it sooner; the start delay is still ignored. macOS repeats requests every 2 s through SDL, so it didn't need this. A wrapper around the rumble handler, two calls in the stock motor setter, and 108 bytes in the stock Report Map, which the Xbox tweak leaves unused; it doesn't use the Home ring's code. Off by default. Needs Rumble over Bluetooth. |
 | Xbox 360 controller over cable | Plugged in by cable it presents as a wired Xbox 360 pad (`045e:028e`), which Apple's own driver takes. It changes the least code of all the tweaks. By cable the controller calls itself "8BitDo Ultimate 2C Wireless Controller", the dongle's name too, because its "8BitDo Ultimate 2C Wired Controller" (`0x179f4`) is for the battery-less 2C Wired, chosen at `0xe902` only when the battery reads 1999 mV or less at power-on. If you choose a name, such as "8BitDo Ultimate 2C (Wired)", this tweak also rewrites that product string (`0x1792c`) and the length it's sent with (`0xe91c`); otherwise it leaves 8BitDo's. Reinstalling keeps a name chosen before. |
+| Name over cable | The name by cable without the Xbox 360 identity: only the product string (`0x1792c`) and its length (`0xe91c`) that the Xbox 360 tweak writes with a name, so the controller stays `2dc8:310a`. It comes with one controller name (below) when the Xbox 360 tweak isn't chosen; the two can't be installed together, and with the Xbox 360 tweak these bytes are that tweak's. With 8BitDo's name it changes nothing. |
 | Dimmer LEDs | Slightly lowers the brightness of the controller's three lights, by giving them weak drive strength. It is subtle: to really change the ring around the Home button, use Home Ring in the Settings tab. |
 | Battery alerts | The ring blinks slowly while charging and quickly at 6 % or less (about 2 hours left on the controller the table was measured on), even if you turned it off. The motors give one short pulse when charging starts, one long pulse when it completes, and two short pulses at 1 % (about 30 minutes), again every 5 minutes. Up to 1.1 the alerts came at 15 % and 5 % of the original percentage, many hours before the end; reinstalling brings the new ones. Needs the Home ring's code. |
 | Controller settings | Adds what the Settings tab changes. Needs the Home ring's code. |
@@ -18,7 +19,7 @@
 | Several Bluetooth devices | The original firmware takes a new Bluetooth address each time it pairs, so only the last host paired can reconnect. This gives it four channels, each with its own address: channel 1 keeps the address it had, and the others are derived from it. Holding Home and a D-pad direction at power-on, with the cable unplugged, chooses one (up 1, right 2, down 3, left 4); a start without Home, including a restart with a direction held, keeps the last one. The pair button pairs the current channel again under a new address and deletes that channel's previous host from the controller's four pairings, so the other channels keep theirs. The firmware keeps its channels in its own record at `0x7b000`. After restoring the original firmware, the controller needs pairing again. Off by default. |
 | Battery level | Included in every install, with no switch: the percentage comes from a table measured on one controller, used mostly over Bluetooth with little rumble, from a full charge until it turned itself off. It follows the time that was left on that controller. The original firmware maps 3499-4100 mV evenly: on the same controller it showed 50 % with 72 % of the time left, and 1 % for the last 7 hours. Other controllers, and games that vibrate a lot, may give somewhat different times. |
 | Bluetooth connection request | Included in every install, with no switch: the controller asks for a 12.5 ms connection interval with no peripheral latency, instead of 7.5 ms with latency 59, or 7.5 ms with no latency with Faster Bluetooth input. macOS refuses any such request from a gamepad and keeps 15 ms; Linux and Windows may follow it. |
-| Home ring | The code that drives the ring around the Home button, installed with any tweak that needs it. Its level is set in the Settings tab or with L4 + R4: normal, 25 %, 5 %, 1 %, 0.1 % or off (the percentage is PWM duty, not perceived brightness). It still blinks while searching or pairing, at its usual brightness, and settles at your level once connected. Installing keeps the ring's level as it is. |
+| Home ring | The code that drives the ring around the Home button, installed with any tweak that needs it. Its level is set in the Settings tab or with L4 + R4 (except with SInput over Bluetooth, where L4 and R4 are Steam's paddles and the chord leaves the ring alone): normal, 25 %, 5 %, 1 %, 0.1 % or off (the percentage is PWM duty, not perceived brightness). It still blinks while searching or pairing, at its usual brightness, and settles at your level once connected. Installing keeps the ring's level as it is. |
 
 Each tweak is a hash-checked set of byte edits to the original firmware 1.09; nothing else in the firmware changes, and the controller's bootloader, MAC, calibration and pairings are never written by the app (with Several Bluetooth devices, the firmware itself deletes a pairing when a channel is paired again). See [SAFEGUARDS.md](../SAFEGUARDS.md) for every check the app makes.
 
@@ -32,3 +33,31 @@ Each tweak is a hash-checked set of byte edits to the original firmware 1.09; no
 The controller's own firmware 1.09 does the switching, unchanged: with the cable unplugged, hold B and Home until it turns off, then hold B while you press Home to turn it on. It then asks for D-input every time it connects over 2.4 GHz, until you turn it off with X and Home held. In D-input mode the app doesn't see the dongle while the controller is on.
 
 The app puts the dongle in update mode by itself whenever it writes; [SAFEGUARDS.md](../SAFEGUARDS.md) describes how it checks and writes the dongle. With the controller connected through the dongle, the app reads the dongle but changes nothing. The controller's own firmware can only be read by cable.
+
+## One controller name
+
+The page's Controller name field and the command line's `--name` give the controller one name in every mode, each with
+its mode's ending, so a host's lists tell the modes apart:
+
+| Mode | String | Room |
+| --- | --- | --- |
+| Xbox Series X\|S over Bluetooth | NAME (X/S) | 27 bytes of UTF-8 with the ending |
+| SInput over Bluetooth | NAME (SInput) | 27 bytes of UTF-8 with the ending |
+| Advertised short name (Bluetooth) | the whole Bluetooth name if it fits in 16 bytes, else its first words that do (8BitDo's is "8BitDo Ultimate") | 16 bytes |
+| Xbox 360 controller over cable | NAME (XUSB) | 38 characters |
+| Normal cable mode (Name over cable) | NAME | 38 characters |
+| Dongle, X-input | NAME (2.4G) | 38 characters |
+| Dongle, D-input | NAME (D-input) | 36 characters |
+
+The short name is what a host may show before it asks for the full name (BlueZ on the Steam Deck does). An empty name
+puts back 8BitDo's names; `--bt-name`, `--cable-name`, `--xinput-name` and `--dinput-name` still set one mode's name
+instead.
+
+## SInput over Bluetooth
+
+SInput over Bluetooth (experimental, installed by name from the command line) presents the controller to Steam's SInput
+driver (`2e8a:10c6`). Its rumble keeps every step a game asks for (0 to 255 per motor) and, with Controller settings
+installed, is scaled by the Vibration strength as the Xbox mode's is; without them it is the game's strength as it is.
+The scaling (`sinput_rumble`) and the paddle check (`ring_paddles`) live in the stock Report Map at `0x1734c`, which
+SInput doesn't use. L4 and R4 are Steam's paddles P3 and P1 in this mode, so the Home ring's L4 + R4 chord doesn't
+change its level there; set it in the Settings tab.

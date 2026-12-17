@@ -113,6 +113,22 @@ class SinputRecipeTest(unittest.TestCase):
         self.assertEqual(at(0x172DC, 27), recipes.SINPUT_NAME)
         self.assertEqual(at(0x17254, 29), bytes([28, 9]) + recipes.SINPUT_NAME)
 
+    def test_its_earlier_forms_say_an_update_exists(self):
+        # the sinput branch's code before the Vibration strength and the paddles (sinput131s, sinputdata131s, ringtail131s)
+        from u2c_customfw.ops import update_available, with_hidden
+        keys = with_hidden(["bt_sinput", "settings", "ring_5"])
+        fresh = self.build(keys)
+        self.assertFalse(recipes.identify(fresh, **self.k).older)
+        old = bytearray(fresh)
+        for e in [e for k in keys for e in recipes.RECIPES[k].edits if e.accepts and any(b"" != a for a in e.accepts)]:
+            if e.addr in (recipes.PACKER_SLOT[0], 0x18274, recipes.RING_CODE[0]):
+                old[e.addr - image.BASE:e.addr - image.BASE + e.size] = e.accepts[-1]
+        old[recipes.LONG_RUMBLE_CODE[0] - image.BASE:recipes.LONG_RUMBLE_CODE[1] - image.BASE] = \
+            self.stock[recipes.LONG_RUMBLE_CODE[0] - image.BASE:recipes.LONG_RUMBLE_CODE[1] - image.BASE]   # no sinput_rumble yet
+        st = recipes.identify(bytes(old), **self.k)
+        self.assertEqual((st.known, st.recipes), (True, tuple(sorted(keys))))
+        self.assertTrue(st.older and update_available(st))
+
     def test_the_page_does_not_offer_it_but_keeps_it(self):
         # not offered (its box is hidden), but shown ticked when installed, so an install from the page keeps it
         self.assertTrue(recipes.RECIPES["bt_sinput"].experimental)
@@ -136,6 +152,12 @@ class RealStockTest(unittest.TestCase):
         self.assertEqual(recipes.identify(recipes.whole(stock)).recipes, ())
         w = recipes.whole(stock)
         at = lambda b, a, n: b[a - image.BASE:a - image.BASE + n]
+        # the name over cable with 8BitDo's name writes nothing: 8BitDo's firmware, with no tweak of its own
+        self.assertEqual(recipes.build(stock, ["cable_name"]), recipes.whole(stock))
+        self.assertEqual(recipes.identify(recipes.build(stock, ["cable_name", "dim_leds"])).recipes, ("dim_leds",))
+        # sinput_rumble and ring_paddles go in the stock Report Map, padded with zeros
+        lr, code = recipes.LONG_RUMBLE_CODE, recipes._blob("sinputrumble.bin")
+        self.assertEqual(at(img, lr[0], lr[1] - lr[0]), code.ljust(lr[1] - lr[0], b"\0"))
         self.assertEqual(at(w, 0x181A4, 2), bytes.fromhex("1700"))       # stock MTU 23
         self.assertEqual(at(w, 0xA178, 4), bytes.fromhex("3a0820a1"))    # tloadr r0, [pc, #0xe8]; tmovs r1, #32
         self.assertEqual(at(w, 0xA264, 4), bytes.fromhex("c0368400"))    # 0x8436c0

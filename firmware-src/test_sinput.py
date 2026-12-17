@@ -12,7 +12,11 @@ STUBS = r"""
 typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32;
 u32 BTN; u16 LX, LY, RX, RY, LT, RT; u8 PCT, FULL, PD, PENDING;
 u32 PREP_BUF; u16 PREP_SIZE; u16 EFF_MTU; u8 LL_BUSY, LINK, REPLIES, TICK;
+u32 RING_CODE; u8 RING_INIT;
 int notify_ret[2];              /* what a send returns: [0] handle 0x19, [1] handle 0x1d */
+#include "settings.h"
+struct settings SETTINGS_RAM; u8 SETTINGS_FLAG;
+void set_vibration(int flag, int loaded, int pct) { SETTINGS_FLAG = flag; SETTINGS_RAM.loaded = loaded; SETTINGS_RAM.f[F_VIBRATION] = pct; }
 int calls, after_calls, after_arg, l2_calls, l2_cid, l2_bad;
 int n_handle[4], n_len[4], n_conn[4]; u8 n_data[4][64];
 int l2cap_send(int conn, int cid, const u8 *h, int hl, const u8 *p, int len) {   /* an ATT notification: as ble_notify */
@@ -69,7 +73,7 @@ def build():
     with open(os.path.join(d, "stubs.c"), "w") as f:
         f.write(STUBS)
     so = os.path.join(d, "sinput.so")
-    subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-Wall", "-Werror", "-DHOST", "-o", so,
+    subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-Wall", "-Werror", "-DHOST", "-I", HERE, "-o", so,
                     os.path.join(HERE, "sinput.c"), os.path.join(d, "stubs.c")], check=True)
     return ctypes.CDLL(so)
 
@@ -238,6 +242,9 @@ def main():
         g(ctypes.c_uint8, "LINK").value = 1
         g(ctypes.c_uint8, "REPLIES").value = 40
         g(ctypes.c_uint8, "LL_BUSY").value = 0
+        lib.set_vibration(0xFF, 0, 0)   # no Settings tweak: blank flash at 0x18ff1
+        g(ctypes.c_uint32, "RING_CODE").value = 0xFFFFFFFF   # no Home ring tweak
+        g(ctypes.c_uint8, "RING_INIT").value = 0
 
     def sent(i):
         n = g(ctypes.c_int * 4, "n_len")[i]
@@ -373,6 +380,16 @@ def main():
     g(ctypes.c_uint8, "REPLIES").value = 0x65
     g(ctypes.c_uint8, "TICK").value = 0
     check(passes(9) == [8], "boot covered by LINK")
+    # the Home ring's L4 + R4 chord (F3): every pass marks its state (init 1 -> 2) once the ring is up, so the chord leaves
+    # the level alone (main_poll, packer.c); never without the ring's code, where 0x841640 is something else
+    for code, init, want in ((0x4B70B500, 1, 2), (0x4B70B500, 0, 0), (0x4B70B500, 2, 2), (0xFFFFFFFF, 1, 1),
+                             (0xFFFFFFFF, 0x2D, 0x2D)):
+        reset()
+        g(ctypes.c_uint32, "RING_CODE").value = code
+        g(ctypes.c_uint8, "RING_INIT").value = init
+        lib.pack_sinput()
+        got = g(ctypes.c_uint8, "RING_INIT").value
+        check(got == want, "ring code %#x init %d -> %d, want %d" % (code, init, got, want))
     reset()
     check(passes(20, mtu=23) == [] and mtu() == 23, "a new connection: nothing before the exchange, the MTU untouched")
     g(ctypes.c_uint8, "TICK").value = 7
@@ -426,6 +443,25 @@ def main():
         mc = g(ctypes.c_int, "motor_calls").value
         args = tuple(g(ctypes.c_uint32 * 3, "motor_args"))
         check(mc == 1 and args == want, "rumble %d %d -> %r (%d calls)" % (l, r, args, mc))
+    # the Vibration strength (Settings tweak), as game_motor does in Xbox mode: every step of the game's kept, times the
+    # percentage; without the tweak (flag blank or record not loaded yet) the game's strengths as they are
+    for flag, loaded, pct, l, r, want in ((1, 1, 100, 200, 100, (200, 100, 255)), (1, 1, 50, 200, 101, (100, 50, 255)),
+                                          (1, 1, 0, 255, 255, (0, 0, 255)), (1, 1, 30, 0, 0, (0, 0, 1)),
+                                          (1, 1, 75, 255, 1, (191, 0, 255)), (1, 0, 50, 200, 100, (200, 100, 255)),
+                                          (0xFF, 1, 50, 200, 100, (200, 100, 255)), (0, 1, 50, 200, 100, (200, 100, 255))):
+        reset()
+        lib.set_vibration(flag, loaded, pct)
+        check(write([0x01, 2, l, 0, r, 0] + [0] * 41) == 0, "rumble accepted")
+        args = tuple(g(ctypes.c_uint32 * 3, "motor_args"))
+        check(g(ctypes.c_int, "motor_calls").value == 1 and args == want,
+              "flag %#x loaded %d vibration %d%%: rumble %d %d -> %r" % (flag, loaded, pct, l, r, args))
+    reset()
+    lib.set_vibration(1, 1, 60)   # a game's fine steps stay apart (riding, water...): 60 % of 1..255 is monotonic
+    seen = []
+    for a in range(256):
+        write([0x01, 2, a, 0, a, 0] + [0] * 41)
+        seen.append(tuple(g(ctypes.c_uint32 * 3, "motor_args"))[0])
+    check(seen == [a * 60 // 100 for a in range(256)] and len(set(seen)) == 154, "60 %% keeps %d steps" % len(set(seen)))
     for v in ([0x01, 1, 255, 0, 255, 0] + [0] * 41, [0x01, 2, 255], [0x01], [], [0x05] + [0] * 46):
         reset()
         check(write(v) == 0 and g(ctypes.c_int, "motor_calls").value == 0, "ignored %r" % v[:4])
