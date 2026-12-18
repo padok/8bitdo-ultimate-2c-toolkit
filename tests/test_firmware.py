@@ -206,6 +206,7 @@ class ControllerNameTest(unittest.TestCase):
         "hgameb.bin": "676ce0dbd8e61ba4eb9b75b870f86e2dfd58c577321fb4c85f875a8940fd4747",
         "hidle.bin": "021a52c52e6f7932d3aa12059aca08a1cdcdf9126c3a66f1013b7248a9955546",
         "hidletask131.bin": "140c10dba0cb03d49e0e8bada0d3f0544aa16764f65cc320aa2f7018e4e39e4f",   # Fixes before its split: idle_task's only entry
+        "ringtailblink.bin": "feb3d230e70d00677f1357a976092dfa89fcc2c243d660059c904ccc9d401222",   # the last whose battery alerts blink
         "ringtail131s.bin": "519676e641cb6dca4d11ae703afa968313e7021fb31dc6a22223d71c77ecf4e0",   # the sinput branch's, before SInput's paddles
         "sinput131s.bin": "7b651727159e61cbf8ab248b7e66df6f152dea1952e8cfe9c268376784440782",     # ... before the Vibration strength
         "sinputdata131s.bin": "76d727a1d2574a93925aef0f36feb1b1191b21d6a1522a7b58304c27ca5922e9", # ... before ring_paddles' call

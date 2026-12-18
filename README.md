@@ -30,7 +30,7 @@ The app installs 8BitDo's own firmware with the tweaks you choose, small edits t
 | **Your own names** | Choose the name the controller shows over Bluetooth and by cable, and the names the dongle shows in X-input and D-input. Nothing is renamed unless you choose a name. |
 | **Adjustable light** | Dim the ring around the Home button or turn it off, from the app or with L4 + R4. |
 | **A more accurate battery level** | The percentage follows the time left, from a table measured over a full discharge of one controller. The original firmware showed 50 % with nearly three quarters of the time left on that same controller. |
-| **Battery alerts** | The ring blinks when about 2 hours are left and the motors pulse at about 30 minutes. They also tell you when charging starts and completes. |
+| **Battery alerts** | The ring breathes while charging and when about 2 hours are left and the motors pulse at about 30 minutes. They also tell you when charging starts and completes. |
 | **Settings that change at once** | Change the dead zones, the stick and trigger ranges, the vibration strength, L4 and R4, the button layout and the power-off time from the app, without installing anything again. |
 | **Fewer interruptions** | Playing only with the sticks no longer turns it off, a lost connection gets its full minute to come back, and unplugging the cable reconnects it over Bluetooth at once. |
 | **Processor rest** | Over Bluetooth, the processor rests between radio events instead of running without a pause, and a watchdog restarts the controller if it ever stops responding. |
