@@ -210,6 +210,7 @@ class ControllerNameTest(unittest.TestCase):
         "ringtail131s.bin": "519676e641cb6dca4d11ae703afa968313e7021fb31dc6a22223d71c77ecf4e0",   # the sinput branch's, before SInput's paddles
         "sinput131s.bin": "7b651727159e61cbf8ab248b7e66df6f152dea1952e8cfe9c268376784440782",     # ... before the Vibration strength
         "sinputdata131s.bin": "76d727a1d2574a93925aef0f36feb1b1191b21d6a1522a7b58304c27ca5922e9", # ... before ring_paddles' call
+        "sinput131sp.bin": "e7bc6d06bbb203fb9e7665643dcc33c725a3fb4c1692afdef2ceac95658b584a",    # ... before star and square were only paddles
         "hota.bin": "e61616020a14bbe20d617776972a0fd2fd3c77034dc9fc8fb392c8679d1b5d26",
         "hscan.bin": "fab672f16abbe46b94882f28294d7b140259149b2ea3aead6503b8622243e861",
         "hstickl.bin": "f8e649a57bed7bb4b8fd75a48f895567b3ba5256f8d8f5fcebfda6332ed0178d",

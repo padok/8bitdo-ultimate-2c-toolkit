@@ -230,7 +230,10 @@ def _make() -> dict[str, Recipe]:
         # The same regions as bt_xbox where both write, so the two are one group; rumble comes with it.
         Recipe("bt_sinput", "SInput gamepad over Bluetooth (experimental)", (), (
             Edit(PACKER_SLOT[0], _blob("sinput.bin").ljust(slot, b"\0"),   # pack_sinput and sinput_write
-                 accepts=(_blob("sinput131s.bin").ljust(slot, b"\0"),)),   # before the Vibration strength and the paddles' chord
+                 accepts=(_blob("sinput131sp.bin").ljust(slot, b"\0"),    # before star and square were only paddles
+                          _blob("sinput131s.bin").ljust(slot, b"\0"))),   # before the Vibration strength and the paddles' chord
+            Edit(0xD266, _blob("sinputhooka.bin"), added=True),     # the scan task's turbo chord without star (sinputkeys.s)
+            Edit(0xD270, _blob("sinputhookb.bin"), added=True),     # ... and its paddle-mapping chord without square
             Edit(LONG_RUMBLE_CODE[0], _blob("sinputrumble.bin").ljust(LONG_RUMBLE_CODE[1] - LONG_RUMBLE_CODE[0], b"\0"),
                  added=True),   # sinput_rumble (the Vibration strength) and ring_paddles (L4 + R4 leave the Home ring alone)
             Edit(0x18274, (_blob("sinput-map.bin").ljust(SINPUT_TABLES - 0x18274, b"\0") + _blob("sinputdata.bin"))

@@ -110,6 +110,8 @@ class SinputRecipeTest(unittest.TestCase):
         self.assertEqual(at(0xA17A, 2), bytes([0x50, 0xA1]))                         # tmovs r1, #80
         self.assertEqual(u32(0xA264), 0x84131C)                                      # the buffer, in RAM ...
         self.assertEqual(at(0x731C, 92), bytes(92))                                  # ... over the dead RAM code it zeroes
+        for addr, blob in ((0xD266, "sinputhooka.bin"), (0xD270, "sinputhookb.bin")):   # the scan task's chords: star and square
+            self.assertEqual(at(addr, 4), (recipes.BLOBS / blob).read_bytes())          # are only paddles (sinputkeys.s)
         self.assertEqual(at(0x172DC, 27), recipes.SINPUT_NAME)
         self.assertEqual(at(0x17254, 29), bytes([28, 9]) + recipes.SINPUT_NAME)
 
@@ -125,6 +127,18 @@ class SinputRecipeTest(unittest.TestCase):
                 old[e.addr - image.BASE:e.addr - image.BASE + e.size] = e.accepts[-1]
         old[recipes.LONG_RUMBLE_CODE[0] - image.BASE:recipes.LONG_RUMBLE_CODE[1] - image.BASE] = \
             self.stock[recipes.LONG_RUMBLE_CODE[0] - image.BASE:recipes.LONG_RUMBLE_CODE[1] - image.BASE]   # no sinput_rumble yet
+        st = recipes.identify(bytes(old), **self.k)
+        self.assertEqual((st.known, st.recipes), (True, tuple(sorted(keys))))
+        self.assertTrue(st.older and update_available(st))
+
+    def test_before_star_and_square_were_only_paddles_says_an_update_exists(self):
+        from u2c_customfw.ops import update_available, with_hidden
+        keys = with_hidden(["bt_sinput", "settings", "ring_5"])
+        old = bytearray(self.build(keys))
+        slot = next(e for e in recipes.RECIPES["bt_sinput"].edits if e.addr == recipes.PACKER_SLOT[0])
+        old[slot.addr - image.BASE:slot.addr - image.BASE + slot.size] = slot.accepts[0]   # 0.1.0's code, without the keys
+        for addr in (0xD266, 0xD270):                                                      # and stock's two chord calls
+            old[addr - image.BASE:addr - image.BASE + 4] = self.stock[addr - image.BASE:addr - image.BASE + 4]
         st = recipes.identify(bytes(old), **self.k)
         self.assertEqual((st.known, st.recipes), (True, tuple(sorted(keys))))
         self.assertTrue(st.older and update_available(st))
