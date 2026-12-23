@@ -61,6 +61,8 @@ installed, is scaled by the Vibration strength as the Xbox mode's is; without th
 The scaling (`sinput_rumble`) and the paddle check (`ring_paddles`) live in the stock Report Map at `0x1734c`, which
 SInput doesn't use. L4 and R4 are Steam's paddles P3 and P1 in this mode, so the Home ring's L4 + R4 chord doesn't
 change its level there; set it in the Settings tab. Star and square are Steam's paddles P2 and P4, and only that: over
-Bluetooth the controller's own turbo (star + a button) and paddle mapping (square + L4 or R4 + buttons) don't see them
-(`sinputkeys.s`, two calls in stock's scan task at `0xd266` and `0xd270`). By cable and over the 2.4 GHz dongle both work
-as before.
+Bluetooth the controller's own turbo (star + a button) and paddle mapping (square + L4 or R4 + buttons) are off
+altogether. Holding star or square sets nothing, a turbo set before doesn't fire and a mapping saved before doesn't
+change the report: every button and all four paddles report as pressed (`sinputkeys.s`, two calls in stock's scan task
+at `0xd266` and `0xd270`, one in its scan step at `0xc3e2`). Settings made by cable or over the 2.4 GHz dongle stay
+stored and work there as before.

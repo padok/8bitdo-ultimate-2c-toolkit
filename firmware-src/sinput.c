@@ -130,8 +130,9 @@ static const u8 features[22] = {
  * P3 P1: R4 P1, star P2, L4 P3, square P4. The word: 0 Start, 1 L3, 2 R3, 3 Select, 4 X, 5 Y, 6 right, 7 left, 8 down,
  * 9 up, 10 LB, 11 RB, 12 B, 13 A, 16 star, 17 Home, 25 R4, 26 L4 (stock clears a mapped paddle's bit), 27 square,
  * 28 the Bluetooth position of the mode switch (never a button). Star and square are only paddles over Bluetooth: stock's
- * turbo (star + a button, 0xcc8c) and paddle mapping (square + L4 or R4 + buttons, 0xccc4) get the word without them
- * (sinputkeys.s); by cable and over the dongle they work as stock. This only sends the word. */
+ * turbo (star + a button, 0xcc8c) and paddle mapping (square + L4 or R4 + buttons, 0xccc4) neither run nor act there
+ * (sinputkeys.s), so the word holds every button as pressed; by cable and over the dongle they work as stock. This
+ * only sends the word. */
 static const u8 reply_head[3] = {0x1b, H_REPLY, 0};	/* ATT Handle Value Notification, handle 0x19 */
 static const u8 src[22] = {14, 13, 5, 6, 10, 9, 8, 7, 2, 3, 11, 12, 0, 0, 28, 17, 1, 4, 18, 0, 27, 26};
 

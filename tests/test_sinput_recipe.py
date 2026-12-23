@@ -110,8 +110,10 @@ class SinputRecipeTest(unittest.TestCase):
         self.assertEqual(at(0xA17A, 2), bytes([0x50, 0xA1]))                         # tmovs r1, #80
         self.assertEqual(u32(0xA264), 0x84131C)                                      # the buffer, in RAM ...
         self.assertEqual(at(0x731C, 92), bytes(92))                                  # ... over the dead RAM code it zeroes
-        for addr, blob in ((0xD266, "sinputhooka.bin"), (0xD270, "sinputhookb.bin")):   # the scan task's chords: star and square
-            self.assertEqual(at(addr, 4), (recipes.BLOBS / blob).read_bytes())          # are only paddles (sinputkeys.s)
+        for addr, blob in ((0xD266, "sinputhooka.bin"), (0xD270, "sinputhookb.bin"),    # the scan task's chords and the scan
+                           (0xC3E2, "sinputhookc.bin"), (0x18390, "sinputkeys.bin")):  # step: star and square are only paddles
+            blob = (recipes.BLOBS / blob).read_bytes()                                  # (sinputkeys.s)
+            self.assertEqual(at(addr, len(blob)), blob)
         self.assertEqual(at(0x172DC, 27), recipes.SINPUT_NAME)
         self.assertEqual(at(0x17254, 29), bytes([28, 9]) + recipes.SINPUT_NAME)
 
@@ -135,10 +137,23 @@ class SinputRecipeTest(unittest.TestCase):
         from u2c_customfw.ops import update_available, with_hidden
         keys = with_hidden(["bt_sinput", "settings", "ring_5"])
         old = bytearray(self.build(keys))
-        slot = next(e for e in recipes.RECIPES["bt_sinput"].edits if e.addr == recipes.PACKER_SLOT[0])
-        old[slot.addr - image.BASE:slot.addr - image.BASE + slot.size] = slot.accepts[0]   # 0.1.0's code, without the keys
-        for addr in (0xD266, 0xD270):                                                      # and stock's two chord calls
-            old[addr - image.BASE:addr - image.BASE + 4] = self.stock[addr - image.BASE:addr - image.BASE + 4]
+        for addr, n in ((0xD266, 4), (0xD270, 4), (0xC3E2, 4), (0x18390, 0x70)):   # 0.1.0: the same code in the packer
+            old[addr - image.BASE:addr - image.BASE + n] = self.stock[addr - image.BASE:addr - image.BASE + n]   # slot,
+        st = recipes.identify(bytes(old), **self.k)                                 # no keys, stock's calls
+        self.assertEqual((st.known, st.recipes), (True, tuple(sorted(keys))))
+        self.assertTrue(st.older and update_available(st))
+
+    def test_the_keys_that_only_hid_star_and_square_say_an_update_exists(self):
+        # 565cf38 (8bit-modkit 0.1.1): the keys after sinput.c in the packer slot, the two chords without star and square,
+        # and the scan step as stock (so turbo and saved mappings still acted over Bluetooth)
+        from u2c_customfw.ops import update_available, with_hidden
+        keys = with_hidden(["bt_sinput", "settings", "ring_5"])
+        old = bytearray(self.build(keys))
+        edits = {e.addr: e for e in recipes.RECIPES["bt_sinput"].edits}
+        for addr in (recipes.PACKER_SLOT[0], 0xD266, 0xD270):
+            old[addr - image.BASE:addr - image.BASE + edits[addr].size] = edits[addr].accepts[0]
+        for addr, n in ((0xC3E2, 4), (0x18390, 0x70)):
+            old[addr - image.BASE:addr - image.BASE + n] = self.stock[addr - image.BASE:addr - image.BASE + n]
         st = recipes.identify(bytes(old), **self.k)
         self.assertEqual((st.known, st.recipes), (True, tuple(sorted(keys))))
         self.assertTrue(st.older and update_available(st))

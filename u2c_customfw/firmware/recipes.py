@@ -230,10 +230,14 @@ def _make() -> dict[str, Recipe]:
         # The same regions as bt_xbox where both write, so the two are one group; rumble comes with it.
         Recipe("bt_sinput", "SInput gamepad over Bluetooth (experimental)", (), (
             Edit(PACKER_SLOT[0], _blob("sinput.bin").ljust(slot, b"\0"),   # pack_sinput and sinput_write
-                 accepts=(_blob("sinput131sp.bin").ljust(slot, b"\0"),    # before star and square were only paddles
+                 accepts=(_blob("sinput131spk.bin").ljust(slot, b"\0"),   # with the keys that only hid star and square
                           _blob("sinput131s.bin").ljust(slot, b"\0"))),   # before the Vibration strength and the paddles' chord
-            Edit(0xD266, _blob("sinputhooka.bin"), added=True),     # the scan task's turbo chord without star (sinputkeys.s)
-            Edit(0xD270, _blob("sinputhookb.bin"), added=True),     # ... and its paddle-mapping chord without square
+            Edit(0x18390, _blob("sinputkeys.bin").ljust(0x70, b"\0"), added=True),   # star and square only paddles (sinputkeys.s)
+            Edit(0xD266, _blob("sinputhooka.bin"), added=True,      # the scan task's turbo chord: none over Bluetooth
+                 accepts=(_blob("sinputhooka131spk.bin"),)),        # ... the earlier keys': without star
+            Edit(0xD270, _blob("sinputhookb.bin"), added=True,      # ... and its paddle-mapping chord: none over Bluetooth
+                 accepts=(_blob("sinputhookb131spk.bin"),)),        # ... the earlier keys': without square
+            Edit(0xC3E2, _blob("sinputhookc.bin"), added=True),     # the scan step: no mapping and no turbo over Bluetooth
             Edit(LONG_RUMBLE_CODE[0], _blob("sinputrumble.bin").ljust(LONG_RUMBLE_CODE[1] - LONG_RUMBLE_CODE[0], b"\0"),
                  added=True),   # sinput_rumble (the Vibration strength) and ring_paddles (L4 + R4 leave the Home ring alone)
             Edit(0x18274, (_blob("sinput-map.bin").ljust(SINPUT_TABLES - 0x18274, b"\0") + _blob("sinputdata.bin"))
